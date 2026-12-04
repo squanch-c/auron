@@ -821,6 +821,7 @@ object AuronConverters extends Logging {
           isPruningExpr = false,
           expr => throw new NotImplementedError(s"unsupported join condition expression: $expr"))
       case _ =>
+        NativeConverters.convertExpr(condition)
     }
   }
 
