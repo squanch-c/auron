@@ -246,6 +246,10 @@ abstract class Shims {
 
   // shim methods for expressions
 
+  def convertTimestampPlusDuration(
+      expr: Expression,
+      convertChild: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode]
+
   def convertMoreExprWithFallback(
       e: Expression,
       isPruningExpr: Boolean,

@@ -661,6 +661,16 @@ class ShimsImpl extends Shims with Logging {
       .build()
   }
 
+  override def convertTimestampPlusDuration(
+      expr: Expression,
+      convertChild: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
+    expr match {
+      case TimestampPlusDuration(timestamp, micros) =>
+        Some(buildTimestampPlusDuration(convertChild(timestamp), micros))
+      case _ => None
+    }
+  }
+
   override def convertMoreExprWithFallback(
       e: Expression,
       isPruningExpr: Boolean,
@@ -712,6 +722,13 @@ class ShimsImpl extends Shims with Logging {
       case e: TaggingExpression =>
         Some(NativeConverters.convertExprWithFallback(e.child, isPruningExpr, fallback))
       case e =>
+        convertTimestampPlusDuration(
+          e,
+          child =>
+            NativeConverters.convertExprWithFallback(child, isPruningExpr, fallback)) match {
+          case Some(v) => return Some(v)
+          case None =>
+        }
         convertCollationAwareMurmur3Hash(e, isPruningExpr, fallback) match {
           case Some(v) => return Some(v)
           case None =>
@@ -730,6 +747,49 @@ class ShimsImpl extends Shims with Logging {
         }
         None
     }
+  }
+
+  private object TimestampPlusDuration {
+    import org.apache.spark.sql.catalyst.expressions._
+
+    @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0")
+    def unapply(add: TimeAdd): Option[(Expression, Literal)] = duration(add)
+
+    @sparkver("4.1 / 4.2")
+    def unapply(add: TimestampAddInterval): Option[(Expression, Literal)] = duration(add)
+
+    @sparkver("3.0 / 3.1")
+    private val duration: TimeAdd => Option[(Expression, Literal)] = _ => None
+
+    @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+    private def duration(
+        add: BinaryExpression with TimeZoneAwareExpression): Option[(Expression, Literal)] = {
+      import org.apache.spark.sql.types.{DayTimeIntervalType, LongType, TimestampType}
+
+      add.right match {
+        // Spark adds whole days in local time. They have a fixed duration in fixed-offset zones.
+        case Literal(value, _: DayTimeIntervalType)
+            if add.left.dataType == TimestampType && add.timeZoneId.isDefined &&
+              add.zoneId.getRules.isFixedOffset =>
+          Some((add.left, Literal(value, LongType)))
+        case _ => None
+      }
+    }
+  }
+
+  private def buildTimestampPlusDuration(
+      timestamp: pb.PhysicalExprNode,
+      micros: Literal): pb.PhysicalExprNode = {
+    val duration = NativeConverters.buildExprNode { builder =>
+      builder.setCast(
+        pb.PhysicalCastNode
+          .newBuilder()
+          .setExpr(NativeConverters.convertExpr(micros))
+          .setArrowType(pb.ArrowType.newBuilder().setDURATION(pb.TimeUnit.Microsecond)))
+    }
+    NativeConverters.buildExprNode(
+      _.setBinaryExpr(
+        pb.PhysicalBinaryExprNode.newBuilder().setL(timestamp).setR(duration).setOp("Plus")))
   }
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")

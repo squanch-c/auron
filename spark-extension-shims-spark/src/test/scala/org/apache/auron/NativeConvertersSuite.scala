@@ -23,7 +23,7 @@ import org.apache.spark.sql.execution.auron.plan.{NativeFilterExec, NativeProjec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
-import org.apache.auron.protobuf.ScalarFunction
+import org.apache.auron.protobuf.{ScalarFunction, TimeUnit}
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.AuronTestUtils
 
@@ -133,6 +133,28 @@ class NativeConvertersSuite
             assert(native.getBinaryExpr.getOp == "Plus")
             assert(!native.toString.contains("spark_udf_wrapper_expr"), native)
           }
+        }
+      }
+    }
+  }
+
+  test("timestamp addition preserves interval literals when its timestamp child falls back") {
+    if (AuronTestUtils.isSparkV32OrGreater) {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val addition = sql("""
+          |SELECT from_utc_timestamp(ts, 'UTC') + INTERVAL '2' MINUTE
+          |FROM VALUES (TIMESTAMP '2026-01-01 12:00:00') AS t(ts)
+          |""".stripMargin).queryExecution.analyzed.expressions.head.children.head
+
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
+          val native = NativeConverters.convertExpr(addition)
+          assert(native.getBinaryExpr.getOp == "Plus", native)
+          assert(native.getBinaryExpr.getL.hasSparkUdfWrapperExpr, native)
+          assert(
+            native.getBinaryExpr.getR.getCast.getArrowType.getDURATION == TimeUnit.Microsecond)
+        }
+        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
+          intercept[NotImplementedError](NativeConverters.convertExpr(addition))
         }
       }
     }
