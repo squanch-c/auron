@@ -49,6 +49,11 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
 import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+import org.apache.spark.sql.catalyst.plans.FullOuter
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.RightOuter
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -492,7 +497,10 @@ object AuronConverters extends Logging {
       s"partitioning not supported: $outputPartitioning")
 
     outputPartitioning match {
+      case partitioning: HashPartitioning =>
+        rejectTimestampDayTimeInterval(partitioning.expressions, "shuffle partitioning")
       case partitioning: RangePartitioning =>
+        rejectTimestampDayTimeInterval(partitioning.ordering, "shuffle partitioning")
         val unsupportedOrderType = partitioning.ordering
           .find(e => !isTypeSupported(e.dataType) && e.dataType != BinaryType)
         assert(
@@ -596,6 +604,7 @@ object AuronConverters extends Logging {
     extConvertProviders.foreach(_.prepare(exec))
 
   def convertSortExec(exec: SortExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(exec.sortOrder, "sort ordering")
     val (sortOrder, global, child) = (exec.sortOrder, exec.global, exec.child)
     logDebugPlanConversion(
       exec,
@@ -693,7 +702,7 @@ object AuronConverters extends Logging {
         case other => other
       }
 
-      validateNativeJoinCondition(condition)
+      validateNativeJoinCondition(condition, joinType, leftKeys ++ rightKeys)
       return Shims.get.createNativeShuffledHashJoinExec(
         addRenameColumnsExec(convertToNative(withoutSort(left))),
         addRenameColumnsExec(convertToNative(withoutSort(right))),
@@ -725,7 +734,7 @@ object AuronConverters extends Logging {
         "joinType" -> joinType,
         "condition" -> condition))
 
-    validateNativeJoinCondition(condition)
+    validateNativeJoinCondition(condition, joinType, leftKeys ++ rightKeys)
     Shims.get.createNativeSortMergeJoinExec(
       addRenameColumnsExec(convertToNative(left)),
       addRenameColumnsExec(convertToNative(right)),
@@ -751,7 +760,7 @@ object AuronConverters extends Logging {
         "buildSide" -> buildSide,
         "requiredReservedOrder" -> requiredReservedOrder))
     try {
-      validateNativeJoinCondition(condition)
+      validateNativeJoinCondition(condition, joinType, leftKeys ++ rightKeys)
       Shims.get.createNativeShuffledHashJoinExec(
         addRenameColumnsExec(convertToNative(left)),
         addRenameColumnsExec(convertToNative(right)),
@@ -804,12 +813,37 @@ object AuronConverters extends Logging {
     }
   }
 
-  private def validateNativeJoinCondition(condition: Option[Expression]): Unit = {
+  private def rejectTimestampDayTimeInterval(
+      expressions: Seq[Expression],
+      context: String): Unit = {
+    if (expressions.exists(NativeConverters.hasTimestampDayTimeInterval)) {
+      throw new UnsupportedOperationException(
+        s"timestamp day-time interval requires Spark execution in $context")
+    }
+  }
+
+  private def validateNativeJoinCondition(
+      condition: Option[Expression],
+      joinType: JoinType,
+      joinKeys: Seq[Expression]): Unit = {
+    rejectTimestampDayTimeInterval(joinKeys, "join keys")
     condition.foreach { expr =>
       assert(
         SparkAuronConfiguration.ENABLE_NATIVE_JOIN_CONDITION.get(),
         "native join condition is disabled")
-      validateNativeJoinConditionExpr(expr)
+      if (NativeConverters.hasTimestampDayTimeInterval(expr)) {
+        // Semi, anti and existence joins may stop at the first matching candidate in Spark.
+        // Native joins evaluate candidate batches, including rows Spark would not evaluate.
+        joinType match {
+          case Inner | LeftOuter | RightOuter | FullOuter =>
+            NativeConverters.convertExpr(expr)
+          case _ =>
+            throw new UnsupportedOperationException(
+              s"timestamp day-time interval requires Spark execution in $joinType join")
+        }
+      } else {
+        validateNativeJoinConditionExpr(expr)
+      }
     }
   }
 
@@ -846,7 +880,7 @@ object AuronConverters extends Logging {
           "condition" -> condition,
           "buildSide" -> buildSide,
           "requiredReservedOrder" -> requiredReservedOrder))
-      validateNativeJoinCondition(condition)
+      validateNativeJoinCondition(condition, joinType, leftKeys ++ rightKeys)
 
       // verify build side is native
       buildSide match {
@@ -897,7 +931,8 @@ object AuronConverters extends Logging {
       require(
         JoinBuildSides.supportsBroadcastJoin(joinType, buildSide),
         s"native broadcast join does not support $joinType with $buildSide")
-      validateNativeJoinCondition(condition)
+      rejectTimestampDayTimeInterval(condition.toSeq, "broadcast nested loop join condition")
+      validateNativeJoinCondition(condition, joinType, Nil)
 
       // verify build side is native
       buildSide match {
@@ -931,6 +966,11 @@ object AuronConverters extends Logging {
   }
 
   def convertBroadcastExchangeExec(exec: BroadcastExchangeExec): SparkPlan = {
+    exec.mode match {
+      case mode: HashedRelationBroadcastMode =>
+        rejectTimestampDayTimeInterval(mode.key, "broadcast join keys")
+      case _ =>
+    }
     logDebugPlanConversion(exec, Seq("mode" -> exec.mode))
     val converted = Shims.get.createNativeBroadcastExchangeExec(exec.mode, exec.child)
     converted.setTagValue(NativeBroadcastExchangeBase.nativeExecutionTag, true)
@@ -949,6 +989,7 @@ object AuronConverters extends Logging {
   }
 
   def convertTakeOrderedAndProjectExec(exec: TakeOrderedAndProjectExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(exec.sortOrder ++ exec.projectList, "take ordered and project")
     logDebugPlanConversion(exec)
     val (limit, offset) = Shims.get.getLimitAndOffset(exec)
     val nativeTakeOrdered = Shims.get.createNativeTakeOrderedExec(
@@ -972,6 +1013,9 @@ object AuronConverters extends Logging {
   }
 
   def convertHashAggregateExec(exec: HashAggregateExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(
+      exec.aggregateExpressions ++ exec.groupingExpressions,
+      "aggregate inputs")
     // split non-trivial children exprs in partial-agg to a ProjectExec
     // for enabling filter-project optimization in native side
     getPartialAggProjection(
@@ -1061,6 +1105,9 @@ object AuronConverters extends Logging {
   }
 
   def convertObjectHashAggregateExec(exec: ObjectHashAggregateExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(
+      exec.aggregateExpressions ++ exec.groupingExpressions,
+      "aggregate inputs")
     // split non-trivial children exprs in partial-agg to a ProjectExec
     // for enabling filter-project optimization in native side
     getPartialAggProjection(
@@ -1125,6 +1172,9 @@ object AuronConverters extends Logging {
   }
 
   def convertSortAggregateExec(exec: SortAggregateExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(
+      exec.aggregateExpressions ++ exec.groupingExpressions,
+      "aggregate inputs")
     logDebugPlanConversion(exec)
 
     // ensure native partial agg exists
@@ -1182,6 +1232,7 @@ object AuronConverters extends Logging {
   }
 
   def convertExpandExec(exec: ExpandExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(exec.projections.flatten, "expand projections")
     logDebugPlanConversion(exec, Seq("projections" -> exec.projections))
     Shims.get.createNativeExpandExec(
       exec.projections,
@@ -1190,6 +1241,9 @@ object AuronConverters extends Logging {
   }
 
   def convertWindowExec(exec: WindowExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(
+      exec.windowExpression ++ exec.partitionSpec ++ exec.orderSpec,
+      "window expressions")
     logDebugPlanConversion(
       exec,
       Seq(
@@ -1213,6 +1267,9 @@ object AuronConverters extends Logging {
       MethodUtils.invokeMethod(exec, "orderSpec").asInstanceOf[Seq[SortOrder]],
       MethodUtils.invokeMethod(exec, "limit").asInstanceOf[Int])
 
+    rejectTimestampDayTimeInterval(
+      Seq(rankLikeFunction) ++ partitionSpec ++ orderSpec,
+      "window group limit expressions")
     logDebugPlanConversion(
       exec,
       Seq(
@@ -1234,6 +1291,7 @@ object AuronConverters extends Logging {
   }
 
   def convertGenerateExec(exec: GenerateExec): SparkPlan = {
+    rejectTimestampDayTimeInterval(Seq(exec.generator), "generator inputs")
     logDebugPlanConversion(
       exec,
       Seq(

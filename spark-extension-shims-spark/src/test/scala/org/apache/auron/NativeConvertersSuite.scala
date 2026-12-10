@@ -16,14 +16,15 @@
  */
 package org.apache.auron
 
-import org.apache.spark.sql.AuronQueryTest
-import org.apache.spark.sql.auron.NativeConverters
+import org.apache.spark.sql.{AuronQueryTest, DataFrame}
+import org.apache.spark.sql.auron.{NativeConverters, Shims}
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, LessThanOrEqual, Literal, Upper}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
 import org.apache.spark.sql.execution.auron.plan.{NativeFilterExec, NativeProjectBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
-import org.apache.auron.protobuf.{ScalarFunction, TimeUnit}
+import org.apache.auron.protobuf.{PhysicalExprNode, ScalarFunction}
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.AuronTestUtils
 
@@ -104,6 +105,56 @@ class NativeConvertersSuite
     }
   }
 
+  private def assertIntervalWrapper(expr: Expression): Unit = {
+    val converted = NativeConverters.convertExpr(expr)
+    assert(converted.hasSparkUdfWrapperExpr, converted)
+    val wrapper = converted.getSparkUdfWrapperExpr
+    assert(wrapper.getParamsCount == expr.references.size, wrapper)
+    (0 until wrapper.getParamsCount).foreach { index =>
+      assert(wrapper.getParams(index).hasColumn, wrapper)
+    }
+    val (bound, _) = NativeConverters.deserializeExpression[Expression, StructType](
+      wrapper.getSerialized.toByteArray)
+    assert(NativeConverters.hasTimestampDayTimeInterval(bound), bound)
+    assert(bound.references.isEmpty, bound)
+    assert(bound.find(_.isInstanceOf[NativeConverters.NativeExprWrapperBase]).isEmpty, bound)
+  }
+
+  private def assertIntervalProject(df: DataFrame, native: Boolean): Unit = {
+    val plan = df.queryExecution.executedPlan
+    val project = collectFirst(plan) {
+      case p: NativeProjectBase
+          if p.expressions.exists(NativeConverters.hasTimestampDayTimeInterval) =>
+        p
+    }
+    assert(project.isDefined == native, plan)
+    if (native) {
+      project.get.expressions.foreach {
+        case alias: Alias if NativeConverters.hasTimestampDayTimeInterval(alias.child) =>
+          assertIntervalWrapper(alias.child)
+        case _ =>
+      }
+    } else {
+      assert(
+        collectFirst(plan) {
+          case p: ProjectExec
+              if p.expressions.exists(NativeConverters.hasTimestampDayTimeInterval) =>
+            p
+        }.isDefined,
+        plan)
+    }
+  }
+
+  private def assertInvalidCast(f: => Any): Unit = {
+    val error = intercept[Exception](f)
+    val messages = Iterator
+      .iterate(error: Throwable)(_.getCause)
+      .takeWhile(_ != null)
+      .map(_.toString)
+      .mkString("\n")
+    assert(messages.contains("CAST_INVALID_INPUT"), messages)
+  }
+
   test("timestamp plus one day preserves local time across daylight saving transitions") {
     if (AuronTestUtils.isSparkV32OrGreater) {
       // Keep the timestamp addition above the shuffle so it is evaluated at runtime.
@@ -122,23 +173,15 @@ class NativeConvertersSuite
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
           "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
           val df = checkSparkAnswer(query)
-          if (zone == "UTC") {
-            val plan = df.queryExecution.executedPlan
-            val project = collectFirst(plan) { case p: NativeProjectBase => p }
-              .getOrElse(fail(plan.toString))
-            val addition = project.expressions
-              .collectFirst { case alias: Alias => alias.child }
-              .getOrElse(fail(project.toString))
-            val native = NativeConverters.convertExpr(addition)
-            assert(native.getBinaryExpr.getOp == "Plus")
-            assert(!native.toString.contains("spark_udf_wrapper_expr"), native)
-          }
+          assertIntervalProject(
+            df,
+            native = Shims.get.shimVersion == "spark-3.5" && fallbackEnabled == "true")
         }
       }
     }
   }
 
-  test("timestamp addition preserves interval literals when its timestamp child falls back") {
+  test("timestamp interval conversion keeps child expressions and literals in Spark") {
     if (AuronTestUtils.isSparkV32OrGreater) {
       withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
         val addition = sql("""
@@ -146,42 +189,207 @@ class NativeConvertersSuite
           |FROM VALUES (TIMESTAMP '2026-01-01 12:00:00') AS t(ts)
           |""".stripMargin).queryExecution.analyzed.expressions.head.children.head
 
-        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "true") {
-          val native = NativeConverters.convertExpr(addition)
-          assert(native.getBinaryExpr.getOp == "Plus", native)
-          assert(native.getBinaryExpr.getL.hasSparkUdfWrapperExpr, native)
-          assert(
-            native.getBinaryExpr.getR.getCast.getArrowType.getDURATION == TimeUnit.Microsecond)
-        }
-        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> "false") {
-          intercept[NotImplementedError](NativeConverters.convertExpr(addition))
+        for (fallbackEnabled <- Seq("false", "true")) {
+          withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+            val convertDirect: Expression => PhysicalExprNode = expr =>
+              NativeConverters.convertExprWithFallback(
+                expr,
+                isPruningExpr = false,
+                fallback => fail(s"unexpected fallback: $fallback"))
+            for (expr <- Seq(addition, Alias(addition, "shifted")())) {
+              if (Shims.get.shimVersion == "spark-3.5" && fallbackEnabled == "true") {
+                assertIntervalWrapper(expr)
+                assert(convertDirect(expr).hasSparkUdfWrapperExpr)
+              } else {
+                intercept[UnsupportedOperationException](NativeConverters.convertExpr(expr))
+                intercept[UnsupportedOperationException](convertDirect(expr))
+              }
+              var pruningFallback = false
+              val pruned = NativeConverters.convertExprWithFallback(
+                expr,
+                isPruningExpr = true,
+                e => {
+                  assert(e == addition)
+                  pruningFallback = true
+                  PhysicalExprNode.getDefaultInstance
+                })
+              assert(pruningFallback)
+              assert(pruned == PhysicalExprNode.getDefaultInstance)
+            }
+            if (Shims.get.shimVersion == "spark-3.5" && fallbackEnabled == "true") {
+              val unknownParent = Upper(Cast(addition, StringType, Some("UTC")))
+              for (convert <- Seq(NativeConverters.convertExpr _, convertDirect)) {
+                val error = intercept[UnsupportedOperationException](convert(unknownParent))
+                assert(error.getMessage.contains("Upper"), error)
+              }
+            }
+          }
         }
       }
     }
   }
 
-  test("filter evaluates a timestamp bound with a day-time interval literal natively") {
+  test("filter evaluates a complete timestamp bound with Spark interval semantics") {
     if (AuronTestUtils.isSparkV32OrGreater) {
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-        val df = sql("""
+      val query = """
           |SELECT ts
           |FROM VALUES (array(TIMESTAMP '2026-01-01 12:00:00',
           |                   TIMESTAMP '2026-01-01 12:00:00.000001',
           |                   CAST(NULL AS TIMESTAMP))) AS v(samples)
           |LATERAL VIEW OUTER explode(samples) x AS ts
           |WHERE ts + INTERVAL '2' MINUTE <= TIMESTAMP '2026-01-01 12:02:00'
-          |""".stripMargin)
-        checkAnswer(df, sql("SELECT TIMESTAMP '2026-01-01 12:00:00'"))
+          |""".stripMargin
+      for (fallbackEnabled <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+          val df = checkSparkAnswer(query)
+          checkAnswer(df, sql("SELECT TIMESTAMP '2026-01-01 12:00:00'"))
+          val plan = df.queryExecution.executedPlan
+          val condition = collectFirst(plan) {
+            case f: NativeFilterExec
+                if NativeConverters.hasTimestampDayTimeInterval(f.condition) =>
+              f.condition
+          }
+          val native = Shims.get.shimVersion == "spark-3.5" && fallbackEnabled == "true"
+          assert(condition.isDefined == native, plan)
+          if (native) {
+            assertIntervalWrapper(
+              condition.get
+                .collectFirst { case e: LessThanOrEqual => e }
+                .getOrElse(fail(condition.toString)))
+          } else {
+            assert(
+              collectFirst(plan) {
+                case f: FilterExec if NativeConverters.hasTimestampDayTimeInterval(f.condition) =>
+                  f
+              }.isDefined,
+              plan)
+          }
+        }
+      }
+    }
+  }
 
+  test("timestamp interval wrappers preserve TRY and conditional evaluation boundaries") {
+    if (Shims.get.shimVersion == "spark-3.5") {
+      val addition = "CAST(s AS TIMESTAMP) + INTERVAL '1' DAY"
+      val sentinel = "TIMESTAMP '2000-01-01 00:00:00'"
+      val expressions = Seq(
+        "try_add(CAST(s AS TIMESTAMP), INTERVAL '1' DAY)",
+        "try_cast(s AS TIMESTAMP) + INTERVAL '1' DAY",
+        s"CASE WHEN s = 'invalid' THEN $sentinel ELSE $addition END",
+        s"IF(s = 'invalid', $sentinel, $addition)",
+        s"COALESCE(CASE WHEN s = 'invalid' THEN $sentinel END, $addition)",
+        s"s = 'invalid' OR $addition > $sentinel",
+        s"s <> 'invalid' AND $addition > $sentinel")
+      for (expression <- expressions; fallbackEnabled <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+          val df = checkSparkAnswer(s"""
+            |SELECT $expression AS result
+            |FROM VALUES (array('invalid', '2026-01-01 12:00:00',
+            |                   CAST(NULL AS STRING))) AS v(samples)
+            |LATERAL VIEW OUTER explode(samples) x AS s
+            |""".stripMargin)
+          assertIntervalProject(df, native = fallbackEnabled == "true")
+        }
+      }
+    }
+  }
+
+  test("timestamp interval TRY handles overflow without suppressing ordinary cast errors") {
+    if (Shims.get.shimVersion == "spark-3.5") {
+      for (fallbackEnabled <- Seq("false", "true")) {
+        withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
+          val df = checkSparkAnswer("""
+            |SELECT try_add(timestamp_micros(us), INTERVAL '1' SECOND) AS result
+            |FROM VALUES (array(0L, 9223372036854775807L,
+            |                   CAST(NULL AS BIGINT))) AS v(samples)
+            |LATERAL VIEW OUTER explode(samples) x AS us
+            |""".stripMargin)
+          assertIntervalProject(df, native = fallbackEnabled == "true")
+          val casts = Seq(
+            "CAST(s AS TIMESTAMP)" -> "2026-01-01 12:00:00",
+            "try_cast(CAST(s AS BIGINT) AS TIMESTAMP)" -> "0")
+          for ((cast, valid) <- casts) {
+            val query = s"""
+              |SELECT $cast + INTERVAL '1' DAY AS result
+              |FROM VALUES (array('invalid', '$valid')) AS v(samples)
+              |LATERAL VIEW OUTER explode(samples) x AS s
+              |""".stripMargin
+            for (enabled <- Seq("false", "true")) {
+              // Disable AQE to inspect the converted plan before the expected failure.
+              withSQLConf(
+                "spark.auron.enable" -> enabled,
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+                val invalid = sql(query)
+                assertIntervalProject(
+                  invalid,
+                  native = enabled == "true" && fallbackEnabled == "true")
+                assertInvalidCast(invalid.collect())
+              }
+            }
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+              assertIntervalProject(checkSparkAnswer(query), native = fallbackEnabled == "true")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("filter skips interval casts after false or null conjuncts") {
+    if (Shims.get.shimVersion == "spark-3.5") {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true") {
+        val df = checkSparkAnswer("""
+          |SELECT s
+          |FROM VALUES (array('bad-null', 'bad-false', '2026-01-01 12:00:00')) AS v(samples)
+          |LATERAL VIEW OUTER explode(samples) x AS s
+          |WHERE (CASE WHEN s = 'bad-null' THEN CAST(NULL AS BOOLEAN)
+          |            ELSE s <> 'bad-false' END)
+          |  AND CAST(s AS TIMESTAMP) + INTERVAL '1' DAY > TIMESTAMP '2026-01-01 00:00:00'
+          |""".stripMargin)
         val plan = df.queryExecution.executedPlan
-        val condition = collectFirst(plan) { case f: NativeFilterExec => f.condition }
-          .getOrElse(fail(plan.toString))
-        val bound = condition
-          .collectFirst { case e: LessThanOrEqual => e }
-          .getOrElse(fail(condition.toString))
-        val native = NativeConverters.convertExpr(bound)
-        assert(native.getBinaryExpr.getL.getBinaryExpr.getOp == "Plus", native)
-        assert(!native.toString.contains("spark_udf_wrapper_expr"), native)
+        assert(
+          collectFirst(plan) {
+            case f: NativeFilterExec
+                if NativeConverters.hasTimestampDayTimeInterval(f.condition) =>
+              f
+          }.isDefined,
+          plan)
+        for (enabled <- Seq("false", "true")) {
+          // Check the converted plan before deliberately triggering the cast error.
+          withSQLConf(
+            "spark.auron.enable" -> enabled,
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            val invalid = sql("""
+              |SELECT s FROM VALUES (array('invalid', '1')) AS v(samples)
+              |LATERAL VIEW OUTER explode(samples) x AS s
+              |WHERE CAST(s AS BIGINT) > 0
+              |  AND timestamp_micros(CASE WHEN s = 'invalid' THEN 0L
+              |                           ELSE CAST(s AS BIGINT) END) + INTERVAL '1' DAY
+              |      >= TIMESTAMP '1970-01-01 00:00:00'
+              |""".stripMargin)
+            val invalidPlan = invalid.queryExecution.executedPlan
+            assert(
+              collectFirst(invalidPlan) {
+                case f: NativeFilterExec
+                    if NativeConverters.hasTimestampDayTimeInterval(f.condition) =>
+                  f
+              }.isDefined == (enabled == "true"),
+              invalidPlan)
+            assertInvalidCast(invalid.collect())
+          }
+        }
       }
     }
   }

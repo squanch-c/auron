@@ -246,9 +246,9 @@ abstract class Shims {
 
   // shim methods for expressions
 
-  def convertTimestampPlusDuration(
-      expr: Expression,
-      convertChild: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode]
+  def isTimestampDayTimeInterval(expr: Expression): Boolean
+
+  def isTimestampIntervalFallbackNode(expr: Expression): Boolean
 
   def convertMoreExprWithFallback(
       e: Expression,

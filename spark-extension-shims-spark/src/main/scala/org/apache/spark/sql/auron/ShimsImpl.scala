@@ -661,13 +661,33 @@ class ShimsImpl extends Shims with Logging {
       .build()
   }
 
-  override def convertTimestampPlusDuration(
-      expr: Expression,
-      convertChild: Expression => pb.PhysicalExprNode): Option[pb.PhysicalExprNode] = {
+  override def isTimestampDayTimeInterval(expr: Expression): Boolean = {
     expr match {
-      case TimestampPlusDuration(timestamp, micros) =>
-        Some(buildTimestampPlusDuration(convertChild(timestamp), micros))
-      case _ => None
+      case TimestampDayTimeInterval() => true
+      case _ => false
+    }
+  }
+
+  override def isTimestampIntervalFallbackNode(expr: Expression): Boolean =
+    timestampIntervalFallbackNode(expr)
+
+  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 4.0 / 4.1 / 4.2")
+  private val timestampIntervalFallbackNode: Expression => Boolean = _ => false
+
+  @sparkver("3.5")
+  private def timestampIntervalFallbackNode(expr: Expression): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions._
+
+    expr match {
+      case _: Literal | _: AttributeReference | _: BoundReference | _: Cast | _: TryEval | _: If |
+          _: CaseWhen | _: Coalesce | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull |
+          _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
+          _: LessThanOrEqual | _: Add | _: Subtract | _: Multiply | _: Divide |
+          _: IntegralDivide | _: Remainder | _: UnaryMinus | _: Abs | _: FromUTCTimestamp |
+          _: ToUTCTimestamp | _: MicrosToTimestamp =>
+        true
+      case TimestampDayTimeInterval() => expr.children.last.isInstanceOf[Literal]
+      case _ => false
     }
   }
 
@@ -722,13 +742,6 @@ class ShimsImpl extends Shims with Logging {
       case e: TaggingExpression =>
         Some(NativeConverters.convertExprWithFallback(e.child, isPruningExpr, fallback))
       case e =>
-        convertTimestampPlusDuration(
-          e,
-          child =>
-            NativeConverters.convertExprWithFallback(child, isPruningExpr, fallback)) match {
-          case Some(v) => return Some(v)
-          case None =>
-        }
         convertCollationAwareMurmur3Hash(e, isPruningExpr, fallback) match {
           case Some(v) => return Some(v)
           case None =>
@@ -749,47 +762,23 @@ class ShimsImpl extends Shims with Logging {
     }
   }
 
-  private object TimestampPlusDuration {
+  private object TimestampDayTimeInterval {
     import org.apache.spark.sql.catalyst.expressions._
 
     @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0")
-    def unapply(add: TimeAdd): Option[(Expression, Literal)] = duration(add)
+    def unapply(add: TimeAdd): Boolean = isDayTime(add)
 
     @sparkver("4.1 / 4.2")
-    def unapply(add: TimestampAddInterval): Option[(Expression, Literal)] = duration(add)
+    def unapply(add: TimestampAddInterval): Boolean = isDayTime(add)
 
     @sparkver("3.0 / 3.1")
-    private val duration: TimeAdd => Option[(Expression, Literal)] = _ => None
+    private val isDayTime: TimeAdd => Boolean = _ => false
 
     @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
-    private def duration(
-        add: BinaryExpression with TimeZoneAwareExpression): Option[(Expression, Literal)] = {
-      import org.apache.spark.sql.types.{DayTimeIntervalType, LongType, TimestampType}
-
-      add.right match {
-        // Spark adds whole days in local time. They have a fixed duration in fixed-offset zones.
-        case Literal(value, _: DayTimeIntervalType)
-            if add.left.dataType == TimestampType && add.timeZoneId.isDefined &&
-              add.zoneId.getRules.isFixedOffset =>
-          Some((add.left, Literal(value, LongType)))
-        case _ => None
-      }
+    private def isDayTime(add: BinaryExpression): Boolean = {
+      import org.apache.spark.sql.types.DayTimeIntervalType
+      add.right.dataType.isInstanceOf[DayTimeIntervalType]
     }
-  }
-
-  private def buildTimestampPlusDuration(
-      timestamp: pb.PhysicalExprNode,
-      micros: Literal): pb.PhysicalExprNode = {
-    val duration = NativeConverters.buildExprNode { builder =>
-      builder.setCast(
-        pb.PhysicalCastNode
-          .newBuilder()
-          .setExpr(NativeConverters.convertExpr(micros))
-          .setArrowType(pb.ArrowType.newBuilder().setDURATION(pb.TimeUnit.Microsecond)))
-    }
-    NativeConverters.buildExprNode(
-      _.setBinaryExpr(
-        pb.PhysicalBinaryExprNode.newBuilder().setL(timestamp).setR(duration).setOp("Plus")))
   }
 
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5")

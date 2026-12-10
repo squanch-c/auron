@@ -17,12 +17,13 @@
 package org.apache.auron
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.auron.NativeConverters
+import org.apache.spark.sql.auron.{NativeConverters, Shims}
 import org.apache.spark.sql.catalyst.expressions.{And, LessThan}
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
 import org.apache.spark.sql.execution.auron.plan.NativeSortMergeJoinBase
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 
+import org.apache.auron.protobuf.JoinSide
 import org.apache.auron.util.AuronTestUtils
 
 class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
@@ -79,7 +80,7 @@ class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
     }
   }
 
-  test("SMJ evaluates timestamp bounds with day-time interval literals natively") {
+  test("SMJ evaluates complete timestamp bounds with Spark interval semantics") {
     if (AuronTestUtils.isSparkV32OrGreater) {
       withSortMergeJoinConf {
         withSQLConf("spark.sql.session.timeZone" -> "UTC") {
@@ -110,11 +111,13 @@ class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
             fallbackEnabled <- Seq("false", "true")
           } {
             withSQLConf(
-              "spark.auron.enabled" -> enabled.toString,
+              "spark.auron.enable" -> enabled.toString,
               "spark.auron.udf.singleChildFallback.enabled" -> fallbackEnabled) {
               val df = sql(inputs + predicate)
+              checkAnswer(df, expected.map(Row(_)))
               val plan = df.queryExecution.executedPlan
-              if (enabled) {
+              if (enabled && fallbackEnabled == "true" &&
+                Shims.get.shimVersion == "spark-3.5") {
                 val join = plan
                   .collectFirst { case j: NativeSortMergeJoinBase => j }
                   .getOrElse(fail(plan.toString))
@@ -125,12 +128,95 @@ class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
                   condition,
                   join.left.output,
                   join.right.output)
-                assert(!filter.getExpression.toString.contains("spark_udf_wrapper_expr"), filter)
+                assert(filter.getExpression.hasSparkUdfWrapperExpr, filter)
+                val wrapper = filter.getExpression.getSparkUdfWrapperExpr
+                assert(wrapper.getParamsCount == 2, filter)
+                assert(wrapper.getParams(0).hasColumn && wrapper.getParams(1).hasColumn, filter)
+                assert(
+                  (0 until filter.getColumnIndicesCount)
+                    .map(index => filter.getColumnIndices(index).getSide)
+                    .toSet == Set(JoinSide.LEFT_SIDE, JoinSide.RIGHT_SIDE),
+                  filter)
               } else {
                 assert(plan.collectFirst { case j: SortMergeJoinExec => j }.isDefined, plan)
+                assert(plan.collectFirst { case j: NativeSortMergeJoinBase => j }.isEmpty, plan)
               }
-              checkAnswer(df, expected.map(Row(_)))
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SMJ interval TRY binds both sides and preserves unmatched outer rows") {
+    if (Shims.get.shimVersion == "spark-3.5") {
+      withSortMergeJoinConf {
+        withSQLConf(
+          "spark.sql.ansi.enabled" -> "true",
+          "spark.sql.session.timeZone" -> "UTC",
+          "spark.auron.udf.singleChildFallback.enabled" -> "true") {
+          val timestamps = """
+            |VALUES (1, TIMESTAMP '2026-01-01 12:00:00'),
+            |       (2, TIMESTAMP '2026-01-01 12:00:00')
+            |""".stripMargin
+          val strings = """
+            |VALUES (1, 'invalid'), (1, '2026-01-01 11:59:00'), (2, 'invalid'),
+            |       (3, CAST(NULL AS STRING))
+            |""".stripMargin
+          for {
+            joinType <- Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER")
+            intervalOnLeft <- Seq(false, true)
+          } {
+            val (left, right, condition) = if (intervalOnLeft) {
+              (
+                s"$strings AS l(k, s)",
+                s"$timestamps AS r(k, ts)",
+                "try_add(CAST(l.s AS TIMESTAMP), INTERVAL '2' MINUTE) >= r.ts")
+            } else {
+              (
+                s"$timestamps AS l(k, ts)",
+                s"$strings AS r(k, s)",
+                "l.ts <= try_add(CAST(r.s AS TIMESTAMP), INTERVAL '2' MINUTE)")
+            }
+            checkJoinPlan(
+              s"""
+                |SELECT /*+ MERGE(l, r) */ *
+                |FROM $left $joinType JOIN $right
+                |ON l.k = r.k AND $condition
+                |""".stripMargin,
+              _.isInstanceOf[NativeSortMergeJoinBase])
+          }
+        }
+      }
+    }
+  }
+
+  test("SMJ interval conditions fall back for semi anti and existence joins") {
+    if (AuronTestUtils.isSparkV32OrGreater) {
+      withSortMergeJoinConf {
+        withSQLConf(
+          "spark.sql.session.timeZone" -> "UTC",
+          "spark.auron.udf.singleChildFallback.enabled" -> "true") {
+          val left = """
+            |VALUES (1, TIMESTAMP '2026-01-01 10:02:00'),
+            |       (2, TIMESTAMP '2026-01-01 11:02:00.000001') AS l(k, ts)
+            |""".stripMargin
+          val right = """
+            |VALUES (1, TIMESTAMP '2026-01-01 10:00:00'),
+            |       (2, TIMESTAMP '2026-01-01 11:00:00') AS r(k, ts)
+            |""".stripMargin
+          val condition = "l.k = r.k AND l.ts <= r.ts + INTERVAL '2' MINUTE"
+          val queries = Seq("LEFT SEMI", "LEFT ANTI").map { joinType =>
+            s"SELECT /*+ MERGE(l, r) */ l.k FROM $left $joinType JOIN $right ON $condition"
+          } :+ s"""
+            |SELECT l.k FROM $left
+            |WHERE l.k = 99 OR EXISTS (SELECT 1 FROM $right WHERE $condition)
+            |""".stripMargin
+          queries.foreach { query =>
+            val df = checkSparkAnswer(query)
+            val plan = stripAQEPlan(df.queryExecution.executedPlan)
+            assert(plan.collectFirst { case j: NativeSortMergeJoinBase => j }.isEmpty, plan)
+            assert(plan.collectFirst { case j: SortMergeJoinExec => j }.isDefined, plan)
           }
         }
       }

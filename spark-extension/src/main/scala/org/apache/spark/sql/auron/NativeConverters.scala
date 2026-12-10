@@ -285,7 +285,8 @@ object NativeConverters extends Logging {
 
   private def buildSparkUdfWrapperExpr(
       sparkExpr: Expression,
-      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
+      fallback: Expression => pb.PhysicalExprNode,
+      preserveExpression: Boolean = false): pb.PhysicalExprNode = {
     // update subquery result if needed
     sparkExpr.foreach {
       case subquery: ExecSubqueryExpression =>
@@ -325,11 +326,14 @@ object NativeConverters extends Logging {
             convertedChild,
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
+          case error: Exception if preserveExpression => throw error
+          case error: NotImplementedError if preserveExpression => throw error
           case _: Exception | _: NotImplementedError =>
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
-    val bound = sparkExpr.mapChildren(bind(_, sparkExpr.isInstanceOf[FromUnixTime]))
+    val bound =
+      sparkExpr.mapChildren(bind(_, preserveExpression || sparkExpr.isInstanceOf[FromUnixTime]))
 
     val paramsSchema = StructType(
       convertedChildren.values
@@ -352,19 +356,51 @@ object NativeConverters extends Logging {
       .build()
   }
 
+  def hasTimestampDayTimeInterval(expr: Expression): Boolean =
+    expr.exists(Shims.get.isTimestampDayTimeInterval)
+
+  def convertTimestampIntervalExpr(expr: Expression): pb.PhysicalExprNode = {
+    def reject(reason: String): Nothing =
+      throw new UnsupportedOperationException(
+        s"timestamp interval requires Spark execution: $reason")
+
+    def checkType(dataType: DataType): Unit = dataType match {
+      case NullType =>
+      case _: AtomicType if isTypeSupported(dataType) =>
+      case _ => reject(s"unsupported input or result type $dataType")
+    }
+
+    if (!singleChildFallbackEnabled) {
+      reject("single-child fallback is disabled")
+    }
+    if (!expr.resolved || !expr.deterministic) {
+      reject("unresolved or nondeterministic expression")
+    }
+    checkType(expr.dataType)
+    expr.foreach { node =>
+      if (!Shims.get.isTimestampIntervalFallbackNode(node)) {
+        reject(s"unsupported expression ${node.getClass.getSimpleName}")
+      }
+      node match {
+        case attr: AttributeReference => checkType(attr.dataType)
+        case ref: BoundReference => checkType(ref.dataType)
+        case _ =>
+      }
+    }
+    // Only columns cross the JVM boundary. Keep TRY and conditional evaluation intact.
+    buildSparkUdfWrapperExpr(
+      expr,
+      child => reject(s"cannot bind input $child"),
+      preserveExpression = true)
+  }
+
   def convertExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
     def fallbackToError: Expression => pb.PhysicalExprNode = { e =>
       throw new NotImplementedError(s"unsupported expression: (${e.getClass}) $e")
     }
 
-    if (!singleChildFallbackEnabled) {
+    if (!singleChildFallbackEnabled || hasTimestampDayTimeInterval(sparkExpr)) {
       return convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
-    }
-
-    // Convert timestamp addition before probing its interval literal in isolation.
-    Shims.get.convertTimestampPlusDuration(sparkExpr, convertExpr) match {
-      case Some(converted) => return converted
-      case None =>
     }
 
     try {
@@ -446,6 +482,16 @@ object NativeConverters extends Logging {
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
     sparkExpr match {
+      case alias: Alias =>
+        convertExprWithFallback(alias.child, isPruningExpr, fallback)
+
+      case expr if hasTimestampDayTimeInterval(expr) =>
+        if (isPruningExpr) {
+          fallback(expr)
+        } else {
+          convertTimestampIntervalExpr(expr)
+        }
+
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
           _: Quarter | _: Hour | _: Minute | _: Second | _: LastDay | _: NextDay | _: DateDiff |
           _: DateAdd | _: DateSub | _: AddMonths | _: MonthsBetween | _: TruncTimestamp |
@@ -496,9 +542,6 @@ object NativeConverters extends Logging {
               .setName(Util.getFieldNameByExprId(ar))
               .build())
         }
-
-      case alias: Alias =>
-        convertExprWithFallback(alias.child, isPruningExpr, fallback)
 
       // ScalarSubquery
       case subquery: ExecSubqueryExpression =>
