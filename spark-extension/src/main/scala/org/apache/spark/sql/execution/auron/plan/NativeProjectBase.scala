@@ -119,13 +119,17 @@ object NativeProjectBase {
 
           case alias: Alias =>
             nativeNamedExprs.append(
-              (Util.getFieldNameByExprId(alias), NativeConverters.convertExpr(alias.child)))
+              (
+                Util.getFieldNameByExprId(alias),
+                NativeConverters.convertExprWithTimestampInterval(alias.child)))
             nativeDataTypes.append(NativeConverters.convertDataType(alias.dataType))
             numAddedColumns += 1
 
           case named =>
             nativeNamedExprs.append(
-              (Util.getFieldNameByExprId(named), NativeConverters.convertExpr(named)))
+              (
+                Util.getFieldNameByExprId(named),
+                NativeConverters.convertExprWithTimestampInterval(named)))
             nativeDataTypes.append(NativeConverters.convertDataType(named.dataType))
             numAddedColumns += 1
         }

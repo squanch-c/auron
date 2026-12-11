@@ -266,7 +266,7 @@ object NativeConverters extends Logging {
     }
     pb.JoinFilter
       .newBuilder()
-      .setExpression(convertExpr(filterExpr))
+      .setExpression(convertExprWithTimestampInterval(filterExpr))
       .setSchema(Util.getNativeSchema(schema))
       .addAllColumnIndices(columnIndices.asJava)
       .build()
@@ -358,6 +358,14 @@ object NativeConverters extends Logging {
 
   def hasTimestampDayTimeInterval(expr: Expression): Boolean =
     expr.exists(Shims.get.isTimestampDayTimeInterval)
+
+  // Only projections and join filters opt into complete Spark expression evaluation.
+  // Other callers retain operator fallback for timestamp interval expressions.
+  def convertExprWithTimestampInterval(expr: Expression): pb.PhysicalExprNode = expr match {
+    case alias: Alias => convertExprWithTimestampInterval(alias.child)
+    case e if hasTimestampDayTimeInterval(e) => convertTimestampIntervalExpr(e)
+    case e => convertExpr(e)
+  }
 
   def convertTimestampIntervalExpr(expr: Expression): pb.PhysicalExprNode = {
     def reject(reason: String): Nothing =
@@ -489,7 +497,8 @@ object NativeConverters extends Logging {
         if (isPruningExpr) {
           fallback(expr)
         } else {
-          convertTimestampIntervalExpr(expr)
+          throw new UnsupportedOperationException(
+            "timestamp interval requires complete Spark expression evaluation")
         }
 
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |

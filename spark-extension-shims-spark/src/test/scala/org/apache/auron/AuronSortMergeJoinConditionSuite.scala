@@ -163,21 +163,19 @@ class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
             |VALUES (1, 'invalid'), (1, '2026-01-01 11:59:00'), (2, 'invalid'),
             |       (3, CAST(NULL AS STRING))
             |""".stripMargin
+          val inputs = Seq(
+            (
+              s"$strings AS l(k, s)",
+              s"$timestamps AS r(k, ts)",
+              "try_add(CAST(l.s AS TIMESTAMP), INTERVAL '2' MINUTE) >= r.ts"),
+            (
+              s"$timestamps AS l(k, ts)",
+              s"$strings AS r(k, s)",
+              "l.ts <= try_add(CAST(r.s AS TIMESTAMP), INTERVAL '2' MINUTE)"))
           for {
             joinType <- Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER")
-            intervalOnLeft <- Seq(false, true)
+            (left, right, condition) <- inputs
           } {
-            val (left, right, condition) = if (intervalOnLeft) {
-              (
-                s"$strings AS l(k, s)",
-                s"$timestamps AS r(k, ts)",
-                "try_add(CAST(l.s AS TIMESTAMP), INTERVAL '2' MINUTE) >= r.ts")
-            } else {
-              (
-                s"$timestamps AS l(k, ts)",
-                s"$strings AS r(k, s)",
-                "l.ts <= try_add(CAST(r.s AS TIMESTAMP), INTERVAL '2' MINUTE)")
-            }
             checkJoinPlan(
               s"""
                 |SELECT /*+ MERGE(l, r) */ *
