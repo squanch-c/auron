@@ -121,7 +121,7 @@ object NativeProjectBase {
             nativeNamedExprs.append(
               (
                 Util.getFieldNameByExprId(alias),
-                NativeConverters.convertExprWithTimestampInterval(alias.child)))
+                NativeConverters.convertExprWithFullFallback(alias.child)))
             nativeDataTypes.append(NativeConverters.convertDataType(alias.dataType))
             numAddedColumns += 1
 
@@ -129,7 +129,7 @@ object NativeProjectBase {
             nativeNamedExprs.append(
               (
                 Util.getFieldNameByExprId(named),
-                NativeConverters.convertExprWithTimestampInterval(named)))
+                NativeConverters.convertExprWithFullFallback(named)))
             nativeDataTypes.append(NativeConverters.convertDataType(named.dataType))
             numAddedColumns += 1
         }

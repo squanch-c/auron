@@ -18,6 +18,7 @@ package org.apache.auron
 
 import org.apache.spark.sql.{AuronQueryTest, DataFrame}
 import org.apache.spark.sql.auron.{NativeConverters, Shims}
+import org.apache.spark.sql.auron.codegen.FallbackExpressionPayload
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, If, Literal, Stack, Upper}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
@@ -107,15 +108,17 @@ class NativeConvertersSuite
   }
 
   private def assertIntervalWrapper(expr: Expression): Unit = {
-    val converted = NativeConverters.convertExprWithTimestampInterval(expr)
+    val converted = NativeConverters.convertExprWithFullFallback(expr)
     assert(converted.hasSparkUdfWrapperExpr, converted)
     val wrapper = converted.getSparkUdfWrapperExpr
     assert(wrapper.getParamsCount == expr.references.size, wrapper)
     (0 until wrapper.getParamsCount).foreach { index =>
       assert(wrapper.getParams(index).hasColumn, wrapper)
     }
-    val (bound, _) = NativeConverters.deserializeExpression[Expression, StructType](
-      wrapper.getSerialized.toByteArray)
+    val (bound, payload) =
+      NativeConverters.deserializeExpression[Expression, FallbackExpressionPayload](
+        wrapper.getSerialized.toByteArray)
+    assert(payload.inputSchema.length == wrapper.getParamsCount, payload)
     assert(NativeConverters.hasTimestampDayTimeInterval(bound), bound)
     assert(bound.references.isEmpty, bound)
     assert(bound.find(_.isInstanceOf[NativeConverters.NativeExprWrapperBase]).isEmpty, bound)
@@ -204,7 +207,7 @@ class NativeConvertersSuite
                 assertIntervalWrapper(expr)
               } else {
                 intercept[UnsupportedOperationException] {
-                  NativeConverters.convertExprWithTimestampInterval(expr)
+                  NativeConverters.convertExprWithFullFallback(expr)
                 }
               }
               ordinaryConverters.foreach { convert =>
@@ -225,7 +228,7 @@ class NativeConvertersSuite
             if (Shims.get.shimVersion == "spark-3.5" && fallbackEnabled == "true") {
               val unknownParent = Upper(Cast(addition, StringType, Some("UTC")))
               val error = intercept[UnsupportedOperationException] {
-                NativeConverters.convertExprWithTimestampInterval(unknownParent)
+                NativeConverters.convertExprWithFullFallback(unknownParent)
               }
               assert(error.getMessage.contains("Upper"), error)
             }
@@ -289,6 +292,24 @@ class NativeConvertersSuite
     }
   }
 
+  test("adjacent interval projections preserve TRY and IF with grouped fallback") {
+    if (Shims.get.shimVersion == "spark-3.5") {
+      withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+        "spark.auron.udf.singleChildFallback.enabled" -> "true",
+        "spark.auron.udf.fallback.evalMode" -> "grouped_fused") {
+        val df = checkSparkAnswer("""
+          |SELECT try_add(CAST(s AS TIMESTAMP), INTERVAL '1' DAY),
+          |       IF(valid, CAST(s AS TIMESTAMP) + INTERVAL '1' DAY, TIMESTAMP '2000-01-01')
+          |FROM VALUES (map('invalid', false, '2026-01-01 12:00:00', true)) AS v(samples)
+          |LATERAL VIEW OUTER explode(samples) x AS s, valid
+          |""".stripMargin)
+        assertIntervalOperator(df, native = true)
+      }
+    }
+  }
+
   test("timestamp interval TRY handles overflow without suppressing ordinary cast errors") {
     if (Shims.get.shimVersion == "spark-3.5") {
       for (fallbackEnabled <- Seq("false", "true")) {
@@ -348,6 +369,13 @@ class NativeConvertersSuite
           |  AND CAST(s AS TIMESTAMP) + INTERVAL '1' DAY > TIMESTAMP '2026-01-01 00:00:00'
           |""".stripMargin)
         assertIntervalOperator(df, native = true, filter = true)
+        val bareColumn = checkSparkAnswer("""
+          |SELECT s
+          |FROM VALUES (map('bad-null', NULL, 'bad-false', false, '2026-01-01', true)) AS v(samples)
+          |LATERAL VIEW OUTER explode(samples) x AS s, valid
+          |WHERE valid AND CAST(s AS TIMESTAMP) + INTERVAL '1' DAY > TIMESTAMP '2026-01-01'
+          |""".stripMargin)
+        assertIntervalOperator(bareColumn, native = true, filter = true)
         for (enabled <- Seq("false", "true")) {
           // Check the converted plan before deliberately triggering the cast error.
           withSQLConf(

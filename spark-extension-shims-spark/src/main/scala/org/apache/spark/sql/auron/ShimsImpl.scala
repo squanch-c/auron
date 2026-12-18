@@ -671,6 +671,7 @@ class ShimsImpl extends Shims with Logging {
   override def isTimestampIntervalFallbackNode(expr: Expression): Boolean =
     timestampIntervalFallbackNode(expr)
 
+  // Enable complete-expression fallback only for Spark 3.5.
   @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 4.0 / 4.1 / 4.2")
   private val timestampIntervalFallbackNode: Expression => Boolean = _ => false
 
@@ -765,12 +766,14 @@ class ShimsImpl extends Shims with Logging {
   private object TimestampDayTimeInterval {
     import org.apache.spark.sql.catalyst.expressions._
 
+    // Spark 4.1 and 4.2 use TimestampAddInterval instead of TimeAdd.
     @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0")
     def unapply(add: TimeAdd): Boolean = isDayTime(add)
 
     @sparkver("4.1 / 4.2")
     def unapply(add: TimestampAddInterval): Boolean = isDayTime(add)
 
+    // DayTimeIntervalType is only available in Spark 3.2 and later.
     @sparkver("3.0 / 3.1")
     private val isDayTime: TimeAdd => Boolean = _ => false
 
@@ -1462,6 +1465,26 @@ class ShimsImpl extends Shims with Logging {
 
   @sparkver("3.0 / 3.1")
   override def getIsSkewJoinFromSHJ(exec: ShuffledHashJoinExec): Boolean = false
+
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
+  override def getShuffleStagePartitionBytes(exec: SparkPlan): Option[Array[Long]] = {
+    exec match {
+      case stage: ShuffleQueryStageExec if stage.isMaterialized =>
+        stage.mapStats.map(_.bytesByPartitionId)
+      case _ => None
+    }
+  }
+
+  // `isMaterialized` is not available before Spark 3.2; `QueryStageExec.computeStats` returns
+  // `None` for a stage that has not been materialized yet, which is the equivalent probe there.
+  @sparkver("3.0 / 3.1")
+  override def getShuffleStagePartitionBytes(exec: SparkPlan): Option[Array[Long]] = {
+    exec match {
+      case stage: ShuffleQueryStageExec if stage.computeStats().isDefined =>
+        stage.mapStats.map(_.bytesByPartitionId)
+      case _ => None
+    }
+  }
 
   @sparkver("3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
   override def getShuffleOrigin(exec: ShuffleExchangeExec): Option[Any] = Some(exec.shuffleOrigin)
