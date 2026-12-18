@@ -1377,7 +1377,6 @@ object AuronConverters extends Logging {
   }
 
   def convertGenerateExec(exec: GenerateExec): SparkPlan = {
-    NativeConverters.checkNativeExpression(exec.generator)
     logDebugPlanConversion(
       exec,
       Seq(

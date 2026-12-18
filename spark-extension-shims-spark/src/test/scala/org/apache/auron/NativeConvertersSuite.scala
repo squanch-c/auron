@@ -19,8 +19,9 @@ package org.apache.auron
 import org.apache.spark.sql.AuronQueryTest
 import org.apache.spark.sql.auron.NativeConverters
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Stack, Upper}
-import org.apache.spark.sql.execution.{FilterExec, GenerateExec, ProjectExec}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.auron.plan.NativeGenerateExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
@@ -158,7 +159,7 @@ class NativeConvertersSuite
           |""".stripMargin).queryExecution.executedPlan
         assert(
           collectFirst(generated) {
-            case g: GenerateExec if g.generator.isInstanceOf[Stack] => g
+            case g: NativeGenerateExec if g.generator.isInstanceOf[Stack] => g
           }.isDefined,
           generated)
       }

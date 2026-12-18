@@ -308,13 +308,11 @@ object NativeConverters extends Logging {
   private def buildSparkUdfWrapperExpr(
       sparkExpr: Expression,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
-    // Casts can enter the wrapper directly through convertExprWithFallback.
-    checkNativeExpression(sparkExpr)
-    // update subquery result if needed
     sparkExpr.foreach {
       case subquery: ExecSubqueryExpression =>
         prepareExecSubquery(subquery)
-      case _ =>
+      // Casts can enter the wrapper directly through convertExprWithFallback.
+      case expr => checkNativeExpressionNode(expr)
     }
     val exprString = sparkExpr.toString()
     val fromUnixTimes = sparkExpr.collect { case expr: FromUnixTime => expr }
@@ -384,8 +382,11 @@ object NativeConverters extends Logging {
   }
 
   // Probing children can serialize an unsupported interval literal or move a cast outside TRY.
-  private[auron] def checkNativeExpression(expr: Expression): Unit = {
-    if (expr.find(Shims.get.isTimestampDayTimeInterval).isDefined) {
+  private[auron] def checkNativeExpression(expr: Expression): Unit =
+    expr.foreach(checkNativeExpressionNode)
+
+  private def checkNativeExpressionNode(expr: Expression): Unit = {
+    if (Shims.get.isTimestampDayTimeInterval(expr)) {
       throw new UnsupportedOperationException("timestamp arithmetic with a day-time interval")
     }
   }
@@ -1398,7 +1399,6 @@ object NativeConverters extends Logging {
   }
 
   def convertAggregateExpr(e: AggregateExpression): pb.PhysicalExprNode = {
-    checkNativeExpression(e)
     val aggBuilder = pb.PhysicalAggExprNode.newBuilder()
     aggBuilder.setReturnType(convertDataType(e.dataType))
 
