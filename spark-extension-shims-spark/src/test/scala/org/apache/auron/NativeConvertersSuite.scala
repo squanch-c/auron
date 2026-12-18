@@ -16,17 +16,15 @@
  */
 package org.apache.auron
 
-import org.apache.spark.sql.{AuronQueryTest, DataFrame}
-import org.apache.spark.sql.auron.{NativeConverters, Shims}
-import org.apache.spark.sql.auron.codegen.FallbackExpressionPayload
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, If, Literal, Stack, Upper}
-import org.apache.spark.sql.execution.{FilterExec, ProjectExec}
+import org.apache.spark.sql.AuronQueryTest
+import org.apache.spark.sql.auron.NativeConverters
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Cast, Expression, FromUnixTime, GreaterThan, Literal, Stack, Upper}
+import org.apache.spark.sql.execution.{FilterExec, GenerateExec, ProjectExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.execution.auron.plan.{NativeAggBase, NativeFilterExec, NativeGenerateBase, NativeProjectBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, StringType, StructType}
 
-import org.apache.auron.protobuf.{PhysicalExprNode, ScalarFunction}
+import org.apache.auron.protobuf.ScalarFunction
 import org.apache.auron.spark.configuration.SparkAuronConfiguration
 import org.apache.auron.util.AuronTestUtils
 
@@ -107,277 +105,63 @@ class NativeConvertersSuite
     }
   }
 
-  private val intervalRows = """
-    |FROM VALUES (array('invalid', '2026-01-01 12:00:00', CAST(NULL AS STRING))) AS v(samples)
-    |LATERAL VIEW OUTER explode(samples) x AS s
-    |""".stripMargin
-  private val addition = "CAST(s AS TIMESTAMP) + INTERVAL '1' DAY"
-  private val guardedAddition = "try_add(CAST(s AS TIMESTAMP), INTERVAL '1' DAY)"
-
-  private def withSpark35IntervalConf(f: => Unit): Unit = {
-    if (Shims.get.shimVersion == "spark-3.5") {
-      withSQLConf(
-        SQLConf.ANSI_ENABLED.key -> "true",
-        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
-        "spark.auron.udf.singleChildFallback.enabled" -> "true")(f)
-    }
-  }
-
-  private def forEachIntervalFallback(f: Boolean => Unit): Unit = {
+  test("timestamp interval expressions cannot cross a native conversion or pruning boundary") {
     if (AuronTestUtils.isSparkV32OrGreater) {
-      for (enabled <- Seq(false, true)) {
-        withSQLConf("spark.auron.udf.singleChildFallback.enabled" -> enabled.toString) {
-          f(enabled && Shims.get.shimVersion == "spark-3.5")
-        }
-      }
-    }
-  }
-
-  private def assertIntervalOperator(
-      df: DataFrame,
-      native: Boolean,
-      filter: Boolean = false): Unit = {
-    val plan = df.queryExecution.executedPlan
-    val operators = collect(plan) {
-      case p @ (_: NativeProjectBase | _: NativeFilterExec)
-          if p.expressions.exists(NativeConverters.requiresFullFallback) =>
-        (true, p.isInstanceOf[NativeFilterExec])
-      case p @ (_: ProjectExec | _: FilterExec)
-          if p.expressions.exists(NativeConverters.requiresFullFallback) =>
-        (false, p.isInstanceOf[FilterExec])
-    }
-    val expected = (native, filter)
-    assert(operators.nonEmpty && operators.forall(_ == expected), plan)
-  }
-
-  private def checkInvalidCast(query: String, native: Boolean, filter: Boolean = false): Unit = {
-    for (enabled <- Seq(false, true)) {
-      // Inspect the physical plan before triggering the expected failure.
-      withSQLConf(
-        "spark.auron.enable" -> enabled.toString,
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val df = sql(query)
-        assertIntervalOperator(df, enabled && native, filter)
-        val error = intercept[Exception](df.collect())
-        val causes = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
-        assert(causes.exists(_.toString.contains("CAST_INVALID_INPUT")), error)
-      }
-    }
-  }
-
-  test("timestamp plus one day preserves local time across daylight saving transitions") {
-    forEachIntervalFallback { native =>
-      for (zone <- Seq("UTC", "America/Los_Angeles")) {
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
-          // Keep the addition above the shuffle so it is evaluated at runtime.
-          val df = checkSparkAnswer("""
-            |SELECT ts + INTERVAL '1' DAY FROM (
-            |  SELECT /*+ REPARTITION(1) */ ts FROM VALUES
-            |    (TIMESTAMP '2024-03-09 12:00:00'), (TIMESTAMP '2024-11-02 12:00:00') AS t(ts))
-            |""".stripMargin)
-          assertIntervalOperator(df, native)
-        }
-      }
-    }
-  }
-
-  test("timestamp interval conversion is restricted to the whole-expression entry point") {
-    forEachIntervalFallback { native =>
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-        def analyzed(expr: String): Expression = sql(s"""
-          |SELECT $expr FROM VALUES (TIMESTAMP '2026-01-01', '0 00:02:00') AS t(ts, s)
+      for (rhs <- Seq("INTERVAL '2' MINUTE", "CAST(s AS INTERVAL DAY TO SECOND)")) {
+        val expr = sql(s"""
+          |SELECT CAST(ts + $rhs AS STRING)
+          |FROM VALUES (TIMESTAMP '2026-01-01', '0 00:02:00') AS t(ts, s)
           |""".stripMargin).queryExecution.analyzed.expressions.head.children.head
-        val shift = analyzed("from_utc_timestamp(ts, 'UTC') + INTERVAL '2' MINUTE")
-        val computed = analyzed("ts + CAST(s AS INTERVAL DAY TO SECOND)")
-        val wrapped = Cast(shift, StringType, Some("UTC"))
-        val aliased = Alias(shift, "shifted")()
-        for (expr <- Seq(shift, aliased, wrapped, computed)) {
-          intercept[UnsupportedOperationException](NativeConverters.convertExpr(expr))
-          intercept[UnsupportedOperationException] {
-            NativeConverters.convertExprWithFallback(expr, false, e => fail(s"unexpected: $e"))
-          }
-          val pruned = NativeConverters.convertExprWithFallback(
-            expr,
-            true,
-            e => {
-              assert(e == (if (expr == aliased) shift else expr))
-              PhysicalExprNode.getDefaultInstance
-            })
-          assert(pruned == PhysicalExprNode.getDefaultInstance)
-          if (native && expr != computed) {
-            assert(NativeConverters.convertExprWithFullFallback(expr).hasSparkUdfWrapperExpr)
-          } else {
-            intercept[UnsupportedOperationException](
-              NativeConverters.convertExprWithFullFallback(expr))
-          }
-        }
+        intercept[UnsupportedOperationException](NativeConverters.convertExpr(expr))
         intercept[UnsupportedOperationException] {
-          NativeConverters.convertExprWithFullFallback(Upper(wrapped))
+          NativeConverters.convertExprWithFallback(expr, false, e => fail(s"unexpected: $e"))
         }
+        val pruned = NativeConverters.convertScanPruningExpr(expr)
+        assert(pruned.getColumn.getName == "!__unsupported_pruning_expr__")
       }
     }
   }
 
-  test("filter evaluates a complete timestamp bound with Spark interval semantics") {
-    forEachIntervalFallback { native =>
+  test("Spark evaluates the complete timestamp interval filter and projection") {
+    if (AuronTestUtils.isSparkV32OrGreater) {
       withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
         val df = checkSparkAnswer("""
-          |SELECT ts FROM VALUES (array(TIMESTAMP '2026-01-01 12:00:00',
-          |  TIMESTAMP '2026-01-01 12:00:00.000001', CAST(NULL AS TIMESTAMP))) AS v(samples)
+          |SELECT ts - INTERVAL '1' DAY FROM VALUES
+          |  (array(TIMESTAMP '2026-01-01 12:00:00', TIMESTAMP '2026-01-01 12:00:00.000001',
+          |    CAST(NULL AS TIMESTAMP))) AS v(samples)
           |LATERAL VIEW OUTER explode(samples) x AS ts
           |WHERE ts + INTERVAL '2' MINUTE <= TIMESTAMP '2026-01-01 12:02:00'
           |""".stripMargin)
-        checkAnswer(df, sql("SELECT TIMESTAMP '2026-01-01 12:00:00'"))
-        assertIntervalOperator(df, native, filter = true)
+        val plan = df.queryExecution.executedPlan
+        assert(collectFirst(plan) { case f: FilterExec => f }.isDefined, plan)
+        assert(collectFirst(plan) { case p: ProjectExec => p }.isDefined, plan)
       }
     }
   }
 
-  test("timestamp interval wrappers preserve TRY and conditional evaluation boundaries") {
-    withSpark35IntervalConf {
-      val sentinel = "TIMESTAMP '2000-01-01'"
-      val expressions = Seq(
-        guardedAddition,
-        "try_cast(s AS TIMESTAMP) + INTERVAL '1' DAY",
-        s"CASE WHEN s = 'invalid' THEN $sentinel ELSE $addition END",
-        s"IF(s = 'invalid', $sentinel, $addition)",
-        s"COALESCE(CASE WHEN s = 'invalid' THEN $sentinel END, $addition)",
-        s"s = 'invalid' OR $addition > $sentinel",
-        s"s <> 'invalid' AND $addition > $sentinel")
-      forEachIntervalFallback { native =>
-        expressions.foreach { expr =>
-          assertIntervalOperator(
-            checkSparkAnswer(s"SELECT $expr AS result $intervalRows"),
-            native)
-        }
-      }
+  test("interval casts stay inside aggregate filters and conditional generator arguments") {
+    if (AuronTestUtils.isSparkV35OrGreater) {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val input = """
+          |FROM VALUES (array('invalid', '2026-01-01')) AS v(samples)
+          |LATERAL VIEW OUTER explode(samples) x AS s
+          |""".stripMargin
+        val add = "CAST(s AS TIMESTAMP) + INTERVAL '1' DAY"
+        val aggregate = checkSparkAnswer(s"SELECT max($add) FILTER (WHERE s <> 'invalid') $input")
+        val plan = aggregate.queryExecution.executedPlan
+        assert(collectFirst(plan) { case a: BaseAggregateExec => a }.isDefined, plan)
 
-      // With two interval bounds, the CAST must still be evaluated inside TRY.
-      val expr = sql(s"""
-        |SELECT ts <= ts + INTERVAL '2' MINUTE AND ts <= $guardedAddition AS result
-        |FROM VALUES (map(TIMESTAMP '2026-01-01', 'invalid')) AS v(samples)
-        |LATERAL VIEW OUTER explode(samples) x AS ts, s
-        |""".stripMargin).queryExecution.optimizedPlan.expressions.head
-      val converted = NativeConverters.convertExprWithFullFallback(expr)
-      assert(converted.hasSparkUdfWrapperExpr, converted)
-      val wrapper = converted.getSparkUdfWrapperExpr
-      val inputs = expr.collect { case a: AttributeReference => a }.distinct
-      assert(inputs.size == 2 && wrapper.getParamsCount == inputs.size, wrapper)
-      inputs.zipWithIndex.foreach { case (column, index) =>
-        assert(wrapper.getParams(index) == NativeConverters.convertExpr(column))
+        val generated = checkSparkAnswer(s"""
+          |SELECT shifted $input
+          |LATERAL VIEW stack(2, IF(s = 'invalid', CAST(NULL AS TIMESTAMP), $add),
+          |  try_add(CAST(s AS TIMESTAMP), INTERVAL '1' DAY)) y AS shifted
+          |""".stripMargin).queryExecution.executedPlan
+        assert(
+          collectFirst(generated) {
+            case g: GenerateExec if g.generator.isInstanceOf[Stack] => g
+          }.isDefined,
+          generated)
       }
-      val (bound, payload) =
-        NativeConverters.deserializeExpression[Expression, FallbackExpressionPayload](
-          wrapper.getSerialized.toByteArray)
-      assert(payload.inputSchema.length == wrapper.getParamsCount)
-      assert(bound.references.isEmpty && NativeConverters.requiresFullFallback(bound), bound)
-      val guarded =
-        bound.find(_.getClass.getSimpleName == "TryEval").getOrElse(fail(bound.toString))
-      assert(guarded.find(_.isInstanceOf[Cast]).isDefined, guarded)
-      assert(bound.find(_.isInstanceOf[NativeConverters.NativeExprWrapperBase]).isEmpty, bound)
-    }
-  }
-
-  test("adjacent interval projections preserve TRY and IF with grouped fallback") {
-    withSpark35IntervalConf {
-      withSQLConf("spark.auron.udf.fallback.evalMode" -> "grouped_fused") {
-        val df = checkSparkAnswer(s"""
-          |SELECT $guardedAddition, IF(valid, $addition, TIMESTAMP '2000-01-01')
-          |FROM VALUES (map('invalid', false, '2026-01-01 12:00:00', true)) AS v(samples)
-          |LATERAL VIEW OUTER explode(samples) x AS s, valid
-          |""".stripMargin)
-        assertIntervalOperator(df, native = true)
-      }
-    }
-  }
-
-  test("timestamp interval TRY handles overflow without suppressing ordinary cast errors") {
-    withSpark35IntervalConf {
-      forEachIntervalFallback { native =>
-        val df = checkSparkAnswer("""
-          |SELECT try_add(timestamp_micros(us), INTERVAL '1' SECOND) AS result
-          |FROM VALUES (array(0L, 9223372036854775807L, CAST(NULL AS BIGINT))) AS v(samples)
-          |LATERAL VIEW OUTER explode(samples) x AS us
-          |""".stripMargin)
-        assertIntervalOperator(df, native)
-        for ((cast, valid) <- Seq(
-            "CAST(s AS TIMESTAMP)" -> "2026-01-01 12:00:00",
-            "try_cast(CAST(s AS BIGINT) AS TIMESTAMP)" -> "0")) {
-          val query = s"""
-            |SELECT $cast + INTERVAL '1' DAY FROM VALUES (array('invalid', '$valid')) AS v(samples)
-            |LATERAL VIEW OUTER explode(samples) x AS s
-            |""".stripMargin
-          checkInvalidCast(query, native)
-          withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-            assertIntervalOperator(checkSparkAnswer(query), native)
-          }
-        }
-      }
-    }
-  }
-
-  test("filter skips interval casts after false or null conjuncts") {
-    withSpark35IntervalConf {
-      for (guard <- Seq(
-          "valid",
-          "CASE WHEN s = 'bad-null' THEN NULL ELSE s <> 'bad-false' END")) {
-        val df = checkSparkAnswer(s"""
-          |SELECT s FROM VALUES
-          |  (map('bad-null', NULL, 'bad-false', false, '2026-01-01', true)) AS v(samples)
-          |LATERAL VIEW OUTER explode(samples) x AS s, valid
-          |WHERE ($guard) AND $addition > TIMESTAMP '2026-01-01'
-          |""".stripMargin)
-        assertIntervalOperator(df, native = true, filter = true)
-      }
-      val invalid = """
-        |SELECT s FROM VALUES (array('invalid', '1')) AS v(samples)
-        |LATERAL VIEW OUTER explode(samples) x AS s
-        |WHERE CAST(s AS BIGINT) > 0 AND
-        |  timestamp_micros(CASE WHEN s = 'invalid' THEN 0L ELSE CAST(s AS BIGINT) END)
-        |    + INTERVAL '1' DAY >= TIMESTAMP '1970-01-01'
-        |""".stripMargin
-      checkInvalidCast(invalid, native = true, filter = true)
-    }
-  }
-
-  test("aggregates keep interval evaluation with their arguments and filters") {
-    withSpark35IntervalConf {
-      for (aggregate <- Seq(
-          s"count($guardedAddition)",
-          s"max($guardedAddition)",
-          s"max($addition) FILTER (WHERE s <> 'invalid')",
-          s"count(*) FILTER (WHERE $guardedAddition >= TIMESTAMP '2026-01-02')")) {
-        val plan =
-          checkSparkAnswer(s"SELECT $aggregate $intervalRows").queryExecution.executedPlan
-        val aggregates = collect(plan) { case a: BaseAggregateExec => a.aggregateExpressions }
-        val projects = collect(plan) { case p: NativeProjectBase => p.expressions }
-        assert(aggregates.exists(_.exists(NativeConverters.requiresFullFallback)), plan)
-        assert(!projects.exists(_.exists(NativeConverters.requiresFullFallback)), plan)
-      }
-      // Spark can discard a non-null count argument without evaluating it.
-      val plan = checkSparkAnswer("""
-        |SELECT k, count(timestamp_micros(id) + INTERVAL '1' DAY)
-        |FROM VALUES (0L, 1), (1L, 1), (2L, 2) AS t(id, k) GROUP BY k
-        |""".stripMargin).queryExecution.executedPlan
-      assert(collectFirst(plan) { case a: NativeAggBase => a }.isDefined, plan)
-    }
-  }
-
-  test("Spark UDTF fallback preserves interval TRY and conditional boundaries") {
-    withSpark35IntervalConf {
-      val plan = checkSparkAnswer(s"""
-        |SELECT shifted $intervalRows
-        |LATERAL VIEW stack(2, IF(s = 'invalid', CAST(NULL AS TIMESTAMP), $addition),
-        |                   $guardedAddition) y AS shifted
-        |""".stripMargin).queryExecution.executedPlan
-      val generator = collect(plan) { case g: NativeGenerateBase => g.expressions }.flatten
-        .collectFirst { case stack: Stack => stack }
-        .getOrElse(fail(plan.toString))
-      assert(NativeConverters.requiresFullFallback(generator), generator)
-      assert(generator.find(_.isInstanceOf[If]).isDefined, generator)
-      assert(generator.find(_.getClass.getSimpleName == "TryEval").isDefined, generator)
-      assert(generator.references.size == 1, generator)
-      assert(generator.find(_.isInstanceOf[NativeConverters.NativeExprWrapperBase]).isEmpty)
     }
   }
 

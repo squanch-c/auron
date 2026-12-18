@@ -49,7 +49,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.aggregate.Final
 import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
 import org.apache.spark.sql.catalyst.plans.logical.Join
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -820,7 +820,7 @@ object AuronConverters extends Logging {
         case other => other
       }
 
-      validateNativeJoinCondition(condition, joinType)
+      validateNativeJoinCondition(condition)
       return Shims.get.createNativeShuffledHashJoinExec(
         addRenameColumnsExec(convertToNative(withoutSort(left))),
         addRenameColumnsExec(convertToNative(withoutSort(right))),
@@ -852,7 +852,7 @@ object AuronConverters extends Logging {
         "joinType" -> joinType,
         "condition" -> condition))
 
-    validateNativeJoinCondition(condition, joinType)
+    validateNativeJoinCondition(condition)
     Shims.get.createNativeSortMergeJoinExec(
       addRenameColumnsExec(convertToNative(left)),
       addRenameColumnsExec(convertToNative(right)),
@@ -888,7 +888,7 @@ object AuronConverters extends Logging {
         "buildSide" -> buildSide,
         "requiredReservedOrder" -> requiredReservedOrder))
     try {
-      validateNativeJoinCondition(condition, joinType)
+      validateNativeJoinCondition(condition)
       Shims.get.createNativeShuffledHashJoinExec(
         addRenameColumnsExec(convertToNative(left)),
         addRenameColumnsExec(convertToNative(right)),
@@ -941,25 +941,12 @@ object AuronConverters extends Logging {
     }
   }
 
-  private def validateNativeJoinCondition(
-      condition: Option[Expression],
-      joinType: JoinType): Unit = {
+  private def validateNativeJoinCondition(condition: Option[Expression]): Unit = {
     condition.foreach { expr =>
       assert(
         SparkAuronConfiguration.ENABLE_NATIVE_JOIN_CONDITION.get(),
         "native join condition is disabled")
-      if (NativeConverters.requiresFullFallback(expr)) {
-        // Spark can stop at the first match. A batch can also contain later, failing candidates.
-        joinType match {
-          case Inner | LeftOuter | RightOuter | FullOuter =>
-            NativeConverters.convertExprWithFullFallback(expr)
-          case _ =>
-            throw new UnsupportedOperationException(
-              s"full expression fallback is unsafe for $joinType")
-        }
-      } else {
-        validateNativeJoinConditionExpr(expr)
-      }
+      validateNativeJoinConditionExpr(expr)
     }
   }
 
@@ -970,7 +957,8 @@ object AuronConverters extends Logging {
           condition,
           isPruningExpr = false,
           expr => throw new NotImplementedError(s"unsupported join condition expression: $expr"))
-      case _ =>
+      // Join filters are otherwise converted only when the native plan executes.
+      case _ => NativeConverters.checkNativeExpression(condition)
     }
   }
 
@@ -996,7 +984,7 @@ object AuronConverters extends Logging {
           "condition" -> condition,
           "buildSide" -> buildSide,
           "requiredReservedOrder" -> requiredReservedOrder))
-      validateNativeJoinCondition(condition, joinType)
+      validateNativeJoinCondition(condition)
 
       // verify build side is native
       buildSide match {
@@ -1047,11 +1035,7 @@ object AuronConverters extends Logging {
       require(
         JoinBuildSides.supportsBroadcastJoin(joinType, buildSide),
         s"native broadcast join does not support $joinType with $buildSide")
-      if (condition.exists(NativeConverters.requiresFullFallback)) {
-        throw new UnsupportedOperationException(
-          "broadcast nested loop join requires a native condition")
-      }
-      validateNativeJoinCondition(condition, joinType)
+      validateNativeJoinCondition(condition)
 
       // verify build side is native
       buildSide match {
@@ -1086,10 +1070,8 @@ object AuronConverters extends Logging {
 
   def convertBroadcastExchangeExec(exec: BroadcastExchangeExec): SparkPlan = {
     exec.mode match {
-      case mode: HashedRelationBroadcastMode
-          if mode.key.exists(NativeConverters.requiresFullFallback) =>
-        throw new UnsupportedOperationException(
-          "broadcast keys cannot use full expression fallback")
+      case mode: HashedRelationBroadcastMode =>
+        mode.key.foreach(NativeConverters.checkNativeExpression)
       case _ =>
     }
     logDebugPlanConversion(exec, Seq("mode" -> exec.mode))
@@ -1395,6 +1377,7 @@ object AuronConverters extends Logging {
   }
 
   def convertGenerateExec(exec: GenerateExec): SparkPlan = {
+    NativeConverters.checkNativeExpression(exec.generator)
     logDebugPlanConversion(
       exec,
       Seq(
@@ -1596,10 +1579,6 @@ object AuronConverters extends Logging {
       : Option[(Seq[AggregateExpression], Seq[NamedExpression], Seq[Alias])] = {
 
     if (!aggregateExprs.forall(_.mode == Partial)) {
-      return None
-    }
-    // Projecting arguments below the aggregate would evaluate them before FILTER.
-    if ((aggregateExprs ++ groupingExprs).exists(NativeConverters.requiresFullFallback)) {
       return None
     }
     val aggExprChildren = aggregateExprs.flatMap(_.aggregateFunction.children)

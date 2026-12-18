@@ -65,7 +65,6 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
 
   private def nativeFilterExprs = {
     val splittedExprs = ArrayBuffer[PhysicalExprNode]()
-    val convert = NativeConverters.filterConverter(condition)
 
     // do not split simple IsNotNull(col) exprs
     def isNaiveIsNotNullColumns(expr: Expression): Boolean = {
@@ -80,7 +79,7 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
         case e @ And(lhs, rhs) if !isNaiveIsNotNullColumns(e) =>
           split(lhs)
           split(rhs)
-        case expr => splittedExprs.append(convert(expr))
+        case expr => splittedExprs.append(NativeConverters.convertExpr(expr))
       }
     }
     split(condition)

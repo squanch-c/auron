@@ -17,10 +17,8 @@
 package org.apache.auron
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.auron.Shims
-import org.apache.spark.sql.catalyst.expressions.{And, LessThan}
+import org.apache.spark.sql.catalyst.expressions.LessThan
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
-import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.auron.plan.NativeSortMergeJoinBase
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 
@@ -80,106 +78,51 @@ class AuronSortMergeJoinConditionSuite extends AuronJoinConditionTestBase {
     }
   }
 
-  private def withIntervalJoin(f: => Unit): Unit = {
+  test("SMJ falls back for timestamp bounds with day-time intervals") {
     if (AuronTestUtils.isSparkV32OrGreater) {
       withSortMergeJoinConf {
-        withSQLConf(
-          "spark.sql.session.timeZone" -> "UTC",
-          "spark.sql.ansi.enabled" -> "true",
-          "spark.auron.udf.singleChildFallback.enabled" -> "true")(f)
-      }
-    }
-  }
+        withSQLConf("spark.sql.session.timeZone" -> "UTC", "spark.sql.ansi.enabled" -> "true") {
+          val inputs = """
+            |SELECT /*+ MERGE(l, r) */ l.id
+            |FROM VALUES (0, 1, TIMESTAMP '2026-01-02'),
+            |            (1, 1, TIMESTAMP '2026-01-02 00:02:00'),
+            |            (2, 1, TIMESTAMP '2026-01-02 00:02:00.000001'),
+            |            (3, 1, TIMESTAMP '2026-01-01'),
+            |            (4, 1, TIMESTAMP '2025-12-31 23:59:59.999999'),
+            |            (5, 1, CAST(NULL AS TIMESTAMP)),
+            |            (6, 2, TIMESTAMP '2026-01-02'),
+            |            (7, 3, TIMESTAMP '2026-01-02') AS l(id, k, ts)
+            |JOIN VALUES (1, TIMESTAMP '2026-01-02', '2026-01-01'),
+            |            (2, CAST(NULL AS TIMESTAMP), '2026-01-01'),
+            |            (3, TIMESTAMP '2026-01-02', 'invalid') AS r(k, ts, s)
+            |ON l.k = r.k AND
+            |""".stripMargin
 
-  private val leftTimes = """
-    |VALUES (0, 1, TIMESTAMP '2026-01-02'),
-    |       (1, 1, TIMESTAMP '2026-01-02 00:02:00'), (2, 1, TIMESTAMP '2026-01-02 00:02:00.000001'),
-    |       (3, 1, TIMESTAMP '2026-01-01 23:59:59.999999'),
-    |       (4, 1, TIMESTAMP '2026-01-01'), (5, 1, TIMESTAMP '2025-12-31 23:59:59.999999'),
-    |       (6, 1, CAST(NULL AS TIMESTAMP)), (7, 2, TIMESTAMP '2026-01-02'),
-    |       (8, 3, TIMESTAMP '2026-01-03 00:00:00.000001') AS l(id, k, ts)
-    |""".stripMargin
-  private val rightTimes =
-    "VALUES (1, TIMESTAMP '2026-01-02'), (2, CAST(NULL AS TIMESTAMP)), " +
-      "(3, TIMESTAMP '2026-01-03') AS r(k, ts)"
+          def checkFallback(predicate: String, expected: Seq[Int]): Unit = {
+            for ((enabled, singleChild) <- Seq((false, false), (true, false), (true, true))) {
+              withSQLConf(
+                "spark.auron.enable" -> enabled.toString,
+                "spark.auron.udf.singleChildFallback.enabled" -> singleChild.toString) {
+                val df = sql(inputs + predicate)
+                checkAnswer(df, expected.map(Row(_)))
+                val plan = df.queryExecution.executedPlan
+                val join = plan.collectFirst { case j: SortMergeJoinExec => j }
+                assert(join.exists(_.condition.isDefined), plan)
+              }
+            }
+          }
 
-  private def hasNativeBounds(plan: SparkPlan): Boolean =
-    plan.isInstanceOf[NativeSortMergeJoinBase] && plan.expressions.exists(_.isInstanceOf[And])
-
-  test("SMJ evaluates complete timestamp bounds with Spark interval semantics") {
-    withIntervalJoin {
-      val inputs = s"SELECT /*+ MERGE(l, r) */ l.id FROM $leftTimes JOIN $rightTimes"
-      val bounds = Seq(
-        ("l.ts >= r.ts AND l.ts <= r.ts + INTERVAL '2' MINUTE", Seq(0, 1, 8)),
-        ("l.ts <= r.ts AND l.ts >= r.ts - INTERVAL '1' DAY", Seq(0, 3, 4)))
-      for {
-        (predicate, expected) <- bounds
-        (enabled, fallback) <- Seq((false, false), (true, false), (true, true))
-      } {
-        withSQLConf(
-          "spark.auron.enable" -> enabled.toString,
-          "spark.auron.udf.singleChildFallback.enabled" -> fallback.toString) {
-          val df = sql(s"$inputs ON l.k = r.k AND $predicate")
-          checkAnswer(df, expected.map(Row(_)))
-          val plan = df.queryExecution.executedPlan
-          val native = enabled && fallback && Shims.get.shimVersion == "spark-3.5"
-          assert(plan.find(hasNativeBounds).isDefined == native, plan)
-          assert(plan.find(_.isInstanceOf[SortMergeJoinExec]).isEmpty == native, plan)
+          checkJoinPlan(inputs + "l.ts >= r.ts", _.isInstanceOf[NativeSortMergeJoinBase])
+          checkFallback("l.ts >= r.ts AND l.ts <= r.ts + INTERVAL '2' MINUTE", Seq(0, 1, 7))
+          checkFallback("l.ts <= r.ts AND l.ts >= r.ts - INTERVAL '1' DAY", Seq(0, 3, 7))
+          if (AuronTestUtils.isSparkV35OrGreater) {
+            // The first bound accepts row 7. Its invalid cast must stay inside TRY.
+            checkFallback(
+              "l.ts <= r.ts + INTERVAL '2' MINUTE AND " +
+                "l.ts <= try_add(CAST(r.s AS TIMESTAMP), INTERVAL '1' DAY)",
+              Seq(0, 3, 4))
+          }
         }
-      }
-    }
-  }
-
-  test("SMJ interval TRY binds both sides and preserves unmatched outer rows") {
-    if (Shims.get.shimVersion == "spark-3.5") {
-      withIntervalJoin {
-        val noon = "TIMESTAMP '2026-01-01 12:00:00'"
-        val timestamps = s"VALUES (1, $noon), (2, $noon) AS t(k, ts)"
-        val strings = """
-          |VALUES (1, 'invalid'), (1, '2026-01-01 11:59:00'),
-          |       (2, 'invalid'), (3, CAST(NULL AS STRING)) AS v(k, s)
-          |""".stripMargin
-        val addition = "try_add(CAST(v.s AS TIMESTAMP), INTERVAL '2' MINUTE)"
-        for {
-          joinType <- Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER")
-          (left, right, bound) <- Seq(
-            (strings, timestamps, s"$addition >= t.ts"),
-            (timestamps, strings, s"t.ts <= $addition"))
-        } {
-          checkJoinPlan(
-            s"SELECT /*+ MERGE(t, v) */ * FROM $left $joinType JOIN $right ON t.k = v.k AND $bound",
-            _.isInstanceOf[NativeSortMergeJoinBase])
-        }
-
-        // Both bounds require fallback. The invalid cast must still be evaluated inside TRY.
-        checkJoinPlan(
-          """
-            |SELECT /*+ MERGE(l, r) */ l.ts, r.s
-            |FROM VALUES (1, TIMESTAMP '2026-01-01 12:00:00'),
-            |            (1, TIMESTAMP '2026-01-01 12:01:00.000001') AS l(k, ts)
-            |JOIN VALUES (1, TIMESTAMP '2026-01-01 11:59:00', 'invalid'),
-            |            (1, TIMESTAMP '2026-01-01 11:59:00', '2025-12-31 12:00:00') AS r(k, ts, s)
-            |ON l.k = r.k AND l.ts <= r.ts + INTERVAL '2' MINUTE
-            |             AND l.ts <= try_add(CAST(r.s AS TIMESTAMP), INTERVAL '1' DAY)
-            |""".stripMargin,
-          hasNativeBounds)
-      }
-    }
-  }
-
-  test("SMJ interval conditions fall back for semi anti and existence joins") {
-    withIntervalJoin {
-      val condition = "l.k = r.k AND l.ts <= r.ts + INTERVAL '2' MINUTE"
-      val queries = Seq("LEFT SEMI", "LEFT ANTI").map { joinType =>
-        s"SELECT /*+ MERGE(l, r) */ l.id FROM $leftTimes $joinType JOIN $rightTimes ON $condition"
-      } :+ s"""
-        |SELECT l.id FROM $leftTimes
-        |WHERE l.id = 99 OR EXISTS (SELECT 1 FROM $rightTimes WHERE $condition)
-        |""".stripMargin
-      queries.foreach { query =>
-        val plan = checkSparkAnswer(query).queryExecution.executedPlan
-        assert(plan.find(_.isInstanceOf[NativeSortMergeJoinBase]).isEmpty, plan)
-        assert(plan.find(_.isInstanceOf[SortMergeJoinExec]).isDefined, plan)
       }
     }
   }

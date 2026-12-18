@@ -28,6 +28,7 @@ import org.apache.spark.sql.auron.NativePartition
 import org.apache.spark.sql.auron.NativeRDD
 import org.apache.spark.sql.auron.NativeSupports
 import org.apache.spark.sql.catalyst.analysis.ResolvedStar
+import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.SortOrder
@@ -116,11 +117,15 @@ object NativeProjectBase {
               addNamedExpression(expr)
             }
 
+          case alias: Alias =>
+            nativeNamedExprs.append(
+              (Util.getFieldNameByExprId(alias), NativeConverters.convertExpr(alias.child)))
+            nativeDataTypes.append(NativeConverters.convertDataType(alias.dataType))
+            numAddedColumns += 1
+
           case named =>
             nativeNamedExprs.append(
-              (
-                Util.getFieldNameByExprId(named),
-                NativeConverters.convertExprWithFullFallback(named)))
+              (Util.getFieldNameByExprId(named), NativeConverters.convertExpr(named)))
             nativeDataTypes.append(NativeConverters.convertDataType(named.dataType))
             numAddedColumns += 1
         }

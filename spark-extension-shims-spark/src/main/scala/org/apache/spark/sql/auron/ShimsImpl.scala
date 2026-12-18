@@ -663,36 +663,17 @@ class ShimsImpl extends Shims with Logging {
 
   // Day-time intervals appeared in Spark 3.2. Spark 4.1 renamed the addition expression.
   @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0")
-  override def requiresFullFallback: Expression => Boolean = {
+  override def isTimestampDayTimeInterval: Expression => Boolean = {
     case add: org.apache.spark.sql.catalyst.expressions.TimeAdd =>
       add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
     case _ => false
   }
 
   @sparkver("4.1 / 4.2")
-  override def requiresFullFallback: Expression => Boolean = {
+  override def isTimestampDayTimeInterval: Expression => Boolean = {
     case add: org.apache.spark.sql.catalyst.expressions.TimestampAddInterval =>
       add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
     case _ => false
-  }
-
-  // Only Spark 3.5 can keep these expressions in a native operator.
-  @sparkver("3.5")
-  override val supportsFullFallback: Expression => Boolean = {
-    import org.apache.spark.sql.catalyst.expressions._
-
-    expr =>
-      expr match {
-        case _: Literal | _: AttributeReference | _: BoundReference | _: Cast | _: TryEval |
-            _: If | _: CaseWhen | _: Coalesce | _: And | _: Or | _: Not | _: IsNull |
-            _: IsNotNull | _: EqualTo | _: EqualNullSafe | _: GreaterThan |
-            _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual | _: Add | _: Subtract |
-            _: Multiply | _: Divide | _: IntegralDivide | _: Remainder | _: UnaryMinus | _: Abs |
-            _: FromUTCTimestamp | _: ToUTCTimestamp | _: MicrosToTimestamp =>
-          true
-        case add: TimeAdd => requiresFullFallback(add) && add.right.isInstanceOf[Literal]
-        case _ => false
-      }
   }
 
   override def convertMoreExprWithFallback(
