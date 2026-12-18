@@ -65,11 +65,7 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
 
   private def nativeFilterExprs = {
     val splittedExprs = ArrayBuffer[PhysicalExprNode]()
-    val preserveIntervalPredicates = NativeConverters.hasTimestampDayTimeInterval(condition)
-    if (preserveIntervalPredicates) {
-      // Validate the original condition before splitting it into Spark filter conjuncts.
-      NativeConverters.convertTimestampIntervalExpr(condition)
-    }
+    val convert = NativeConverters.filterConverter(condition)
 
     // do not split simple IsNotNull(col) exprs
     def isNaiveIsNotNullColumns(expr: Expression): Boolean = {
@@ -84,10 +80,7 @@ abstract class NativeFilterBase(condition: Expression, override val child: Spark
         case e @ And(lhs, rhs) if !isNaiveIsNotNullColumns(e) =>
           split(lhs)
           split(rhs)
-        case expr =>
-          splittedExprs.append(
-            if (preserveIntervalPredicates) NativeConverters.convertTimestampIntervalExpr(expr)
-            else NativeConverters.convertExpr(expr))
+        case expr => splittedExprs.append(convert(expr))
       }
     }
     split(condition)

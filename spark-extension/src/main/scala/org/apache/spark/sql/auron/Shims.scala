@@ -246,9 +246,9 @@ abstract class Shims {
 
   // shim methods for expressions
 
-  def isTimestampDayTimeInterval(expr: Expression): Boolean
+  def requiresFullFallback: Expression => Boolean = _ => false
 
-  def isTimestampIntervalFallbackNode(expr: Expression): Boolean
+  def supportsFullFallback: Expression => Boolean = _ => false
 
   def convertMoreExprWithFallback(
       e: Expression,

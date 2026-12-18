@@ -335,22 +335,20 @@ object NativeConverters extends Logging {
     val convertedChildren = mutable.LinkedHashMap[pb.PhysicalExprNode, BoundReference]()
     def bind(p: Expression, preserveInputs: Boolean): Expression = p match {
       case p: Literal => p
-      // Keep casts and arithmetic in Spark when from_unixtime falls back.
+      // Preserve casts and arithmetic inside the Spark expression when only columns may cross.
       case p
           if preserveInputs && !p.isInstanceOf[AttributeReference] &&
             !p.isInstanceOf[BoundReference] =>
         p.mapChildren(bind(_, preserveInputs = true))
       case p =>
         try {
-          val convertedChild = convertExprWithFallback(p, isPruningExpr = false, fallback)
+          val convertedChild = convertExprNodeInternal(p, isPruningExpr = false, fallback)
           val nextBindIndex = convertedChildren.size
           convertedChildren.getOrElseUpdate(
             convertedChild,
             BoundReference(nextBindIndex, p.dataType, p.nullable))
         } catch {
-          case error: Exception if preserveExpression => throw error
-          case error: NotImplementedError if preserveExpression => throw error
-          case _: Exception | _: NotImplementedError =>
+          case _: Exception | _: NotImplementedError if !preserveExpression =>
             p.mapChildren(bind(_, preserveInputs || p.isInstanceOf[FromUnixTime]))
         }
     }
@@ -389,58 +387,61 @@ object NativeConverters extends Logging {
     pb.PhysicalExprNode.newBuilder().setSparkUdfWrapperExpr(wrapper).build()
   }
 
-  def hasTimestampDayTimeInterval(expr: Expression): Boolean =
-    expr.find(Shims.get.isTimestampDayTimeInterval).isDefined
+  def requiresFullFallback(expr: Expression): Boolean =
+    expr.find(Shims.get.requiresFullFallback).isDefined
 
-  // Preserve the full Spark expression when splitting it could evaluate a guarded child early.
-  def convertExprWithFullFallback(expr: Expression): pb.PhysicalExprNode = expr match {
-    case alias: Alias => convertExprWithFullFallback(alias.child)
-    case e if hasTimestampDayTimeInterval(e) => convertTimestampIntervalExpr(e)
-    case e => convertExpr(e)
-  }
-
-  def convertTimestampIntervalExpr(expr: Expression): pb.PhysicalExprNode = {
+  // Keep guarded children (e.g. CAST inside TRY) in Spark, binding only input columns.
+  private def convertFullFallback(expr: Expression): pb.PhysicalExprNode = {
     def reject(reason: String): Nothing =
-      throw new UnsupportedOperationException(
-        s"timestamp interval requires Spark execution: $reason")
+      throw new UnsupportedOperationException(s"cannot evaluate full Spark expression: $reason")
 
-    def checkType(dataType: DataType): Unit = dataType match {
+    def checkType(t: DataType): Unit = t match {
       case NullType =>
-      case _: AtomicType if isTypeSupported(dataType) =>
-      case _ => reject(s"unsupported input or result type $dataType")
+      case _: AtomicType if isTypeSupported(t) =>
+      case _ => reject(s"unsupported input or result type $t")
     }
 
-    if (!singleChildFallbackEnabled) {
-      reject("single-child fallback is disabled")
-    }
-    if (!expr.resolved || !expr.deterministic) {
-      reject("unresolved or nondeterministic expression")
-    }
+    if (!singleChildFallbackEnabled) reject("single-child fallback is disabled")
+    if (!expr.resolved || !expr.deterministic) reject("unresolved or nondeterministic expression")
     checkType(expr.dataType)
     expr.foreach { node =>
-      if (!Shims.get.isTimestampIntervalFallbackNode(node)) {
-        reject(s"unsupported expression ${node.getClass.getSimpleName}")
-      }
+      if (!Shims.get.supportsFullFallback(node)) reject(node.getClass.getSimpleName)
       node match {
-        case attr: AttributeReference => checkType(attr.dataType)
-        case ref: BoundReference => checkType(ref.dataType)
+        case _: AttributeReference | _: BoundReference => checkType(node.dataType)
         case _ =>
       }
     }
-    // Only columns cross the JVM boundary. Keep TRY and conditional evaluation intact.
     buildSparkUdfWrapperExpr(
       expr,
       child => reject(s"cannot bind input $child"),
       preserveExpression = true)
   }
 
+  // All conjuncts share the same binding policy, even after splitting a filter at AND.
+  def filterConverter(condition: Expression): Expression => pb.PhysicalExprNode =
+    if (requiresFullFallback(condition)) convertFullFallback else convertRegularExpr
+
+  def convertExprWithFullFallback(expr: Expression): pb.PhysicalExprNode = expr match {
+    case alias: Alias => convertExprWithFullFallback(alias.child)
+    case e if requiresFullFallback(e) => convertFullFallback(e)
+    case e => convertRegularExpr(e)
+  }
+
   def convertExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
+    if (requiresFullFallback(sparkExpr)) rejectFullFallback()
+    convertRegularExpr(sparkExpr)
+  }
+
+  private def rejectFullFallback(): Nothing =
+    throw new UnsupportedOperationException("expression requires complete Spark evaluation")
+
+  private def convertRegularExpr(sparkExpr: Expression): pb.PhysicalExprNode = {
     def fallbackToError: Expression => pb.PhysicalExprNode = { e =>
       throw new NotImplementedError(s"unsupported expression: (${e.getClass}) $e")
     }
 
-    if (!singleChildFallbackEnabled || hasTimestampDayTimeInterval(sparkExpr)) {
-      return convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
+    if (!singleChildFallbackEnabled) {
+      return convertExprNodeInternal(sparkExpr, isPruningExpr = false, fallbackToError)
     }
 
     try {
@@ -448,7 +449,7 @@ object NativeConverters extends Logging {
       var numInconvertibleChildren = 0
       sparkExpr.children.foreach { child =>
         try {
-          convertExprWithFallback(child, isPruningExpr = false, fallbackToError)
+          convertExprNodeInternal(child, isPruningExpr = false, fallbackToError)
         } catch {
           case _: NotImplementedError =>
             numInconvertibleChildren += 1
@@ -460,12 +461,12 @@ object NativeConverters extends Logging {
       //  1 - fallback the only inconvertible children
       //  N - fallback the whole expression
       numInconvertibleChildren match {
-        case 0 => convertExprWithFallback(sparkExpr, isPruningExpr = false, fallbackToError)
+        case 0 => convertExprNodeInternal(sparkExpr, isPruningExpr = false, fallbackToError)
         case 1 =>
           val childrenConverted = sparkExpr.mapChildren { child =>
             try {
               val converted =
-                convertExprWithFallback(child, isPruningExpr = false, fallbackToError)
+                convertExprNodeInternal(child, isPruningExpr = false, fallbackToError)
               child match {
                 // Preserve literal parameters only after successful conversion.
                 case literal: Literal => literal
@@ -474,12 +475,12 @@ object NativeConverters extends Logging {
               }
             } catch {
               case _: NotImplementedError =>
-                val fallbacked = convertExpr(child)
+                val fallbacked = convertRegularExpr(child)
                 Shims.get.createNativeExprWrapper(fallbacked, child.dataType, child.nullable)
             }
           }
           val converted =
-            convertExprWithFallback(childrenConverted, isPruningExpr = false, fallbackToError)
+            convertExprNodeInternal(childrenConverted, isPruningExpr = false, fallbackToError)
           // The synthetic children above no longer expose the original child's determinism.
           if (converted.hasSparkUdfWrapperExpr &&
             converted.getSparkUdfWrapperExpr.getFusionMaxFields > 0 &&
@@ -523,6 +524,17 @@ object NativeConverters extends Logging {
   def convertExprWithFallback(
       sparkExpr: Expression,
       isPruningExpr: Boolean,
+      fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = sparkExpr match {
+    case alias: Alias => convertExprWithFallback(alias.child, isPruningExpr, fallback)
+    case e if requiresFullFallback(e) =>
+      if (isPruningExpr) fallback(e) else rejectFullFallback()
+    case e => convertExprNodeInternal(e, isPruningExpr, fallback)
+  }
+
+  // Root conversion already checked the tree before probing or rewriting its children.
+  private def convertExprNodeInternal(
+      sparkExpr: Expression,
+      isPruningExpr: Boolean,
       fallback: Expression => pb.PhysicalExprNode): pb.PhysicalExprNode = {
 
     val buildBinaryExprNode: (Expression, Expression, String) => PhysicalExprNode =
@@ -533,17 +545,6 @@ object NativeConverters extends Logging {
       this.buildExtScalarFunctionNode(_, _, _, isPruningExpr, fallback)
 
     sparkExpr match {
-      case alias: Alias =>
-        convertExprWithFallback(alias.child, isPruningExpr, fallback)
-
-      case expr if hasTimestampDayTimeInterval(expr) =>
-        if (isPruningExpr) {
-          fallback(expr)
-        } else {
-          throw new UnsupportedOperationException(
-            "timestamp interval requires complete Spark expression evaluation")
-        }
-
       case e @ (_: Year | _: Month | _: DayOfMonth | _: DayOfYear | _: DayOfWeek | _: WeekOfYear |
           _: Quarter | _: Hour | _: Minute | _: Second | _: LastDay | _: NextDay | _: DateDiff |
           _: DateAdd | _: DateSub | _: AddMonths | _: MonthsBetween | _: TruncTimestamp |
@@ -595,6 +596,9 @@ object NativeConverters extends Logging {
               .build())
         }
 
+      case alias: Alias =>
+        convertExprNodeInternal(alias.child, isPruningExpr, fallback)
+
       // ScalarSubquery
       case subquery: ExecSubqueryExpression =>
         prepareExecSubquery(subquery)
@@ -611,7 +615,7 @@ object NativeConverters extends Logging {
         }
 
       case expr if isNoOpAnsiCast(expr) =>
-        convertExprWithFallback(expr.children.head, isPruningExpr, fallback)
+        convertExprNodeInternal(expr.children.head, isPruningExpr, fallback)
 
       // cast
       case cast: Cast =>
@@ -640,7 +644,7 @@ object NativeConverters extends Logging {
             _.setTryCast(
               pb.PhysicalTryCastNode
                 .newBuilder()
-                .setExpr(convertExprWithFallback(castChild, isPruningExpr, fallback))
+                .setExpr(convertExprNodeInternal(castChild, isPruningExpr, fallback))
                 .setArrowType(convertDataType(cast.dataType))
                 .build())
           }
@@ -652,9 +656,9 @@ object NativeConverters extends Logging {
           _.setInList(
             pb.PhysicalInListNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(value, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(value, isPruningExpr, fallback))
               .addAllList(
-                list.map(expr => convertExprWithFallback(expr, isPruningExpr, fallback)).asJava))
+                list.map(expr => convertExprNodeInternal(expr, isPruningExpr, fallback)).asJava))
         }
 
       // in
@@ -663,10 +667,10 @@ object NativeConverters extends Logging {
           _.setInList(
             pb.PhysicalInListNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(value, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(value, isPruningExpr, fallback))
               .addAllList(set.map {
                 case utf8string: UTF8String =>
-                  convertExprWithFallback(
+                  convertExprNodeInternal(
                     Literal(utf8string, StringType),
                     isPruningExpr,
                     fallback)
@@ -680,7 +684,7 @@ object NativeConverters extends Logging {
           _.setIsNullExpr(
             pb.PhysicalIsNull
               .newBuilder()
-              .setExpr(convertExprWithFallback(child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(child, isPruningExpr, fallback))
               .build())
         }
       case IsNotNull(child) =>
@@ -688,7 +692,7 @@ object NativeConverters extends Logging {
           _.setIsNotNullExpr(
             pb.PhysicalIsNotNull
               .newBuilder()
-              .setExpr(convertExprWithFallback(child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(child, isPruningExpr, fallback))
               .build())
         }
       case Not(EqualTo(lhs, rhs)) => buildBinaryExprNode(lhs, rhs, "NotEq")
@@ -697,7 +701,7 @@ object NativeConverters extends Logging {
           _.setNotExpr(
             pb.PhysicalNot
               .newBuilder()
-              .setExpr(convertExprWithFallback(child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(child, isPruningExpr, fallback))
               .build())
         }
       case unaryMinus: UnaryMinus =>
@@ -705,7 +709,7 @@ object NativeConverters extends Logging {
           _.setNegative(
             pb.PhysicalNegativeNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(unaryMinus.child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(unaryMinus.child, isPruningExpr, fallback))
               .build())
         }
 
@@ -747,8 +751,8 @@ object NativeConverters extends Logging {
                 _.setBinaryExpr(
                   pb.PhysicalBinaryExprNode
                     .newBuilder()
-                    .setL(convertExprWithFallback(Cast(lhs, resultType), isPruningExpr, fallback))
-                    .setR(convertExprWithFallback(rhs, isPruningExpr, fallback))
+                    .setL(convertExprNodeInternal(Cast(lhs, resultType), isPruningExpr, fallback))
+                    .setR(convertExprNodeInternal(rhs, isPruningExpr, fallback))
                     .setOp("Plus"))
               }))
           }
@@ -787,8 +791,8 @@ object NativeConverters extends Logging {
                 _.setBinaryExpr(
                   pb.PhysicalBinaryExprNode
                     .newBuilder()
-                    .setL(convertExprWithFallback(Cast(lhs, resultType), isPruningExpr, fallback))
-                    .setR(convertExprWithFallback(rhs, isPruningExpr, fallback))
+                    .setL(convertExprNodeInternal(Cast(lhs, resultType), isPruningExpr, fallback))
+                    .setR(convertExprNodeInternal(rhs, isPruningExpr, fallback))
                     .setOp("Minus"))
               }))
           }
@@ -827,8 +831,8 @@ object NativeConverters extends Logging {
                 _.setBinaryExpr(
                   pb.PhysicalBinaryExprNode
                     .newBuilder()
-                    .setL(convertExprWithFallback(Cast(lhs, resultType), isPruningExpr, fallback))
-                    .setR(convertExprWithFallback(rhs, isPruningExpr, fallback))
+                    .setL(convertExprNodeInternal(Cast(lhs, resultType), isPruningExpr, fallback))
+                    .setR(convertExprNodeInternal(rhs, isPruningExpr, fallback))
                     .setOp("Multiply"))
               }))
           }
@@ -875,7 +879,7 @@ object NativeConverters extends Logging {
                 _.setBinaryExpr(
                   pb.PhysicalBinaryExprNode
                     .newBuilder()
-                    .setL(convertExprWithFallback(Cast(lhs, resultType), isPruningExpr, fallback))
+                    .setL(convertExprNodeInternal(Cast(lhs, resultType), isPruningExpr, fallback))
                     .setR(buildExtScalarFunction("Spark_NullIfZero", rhs :: Nil, rhs.dataType))
                     .setOp("Divide"))
               }))
@@ -888,7 +892,7 @@ object NativeConverters extends Logging {
             _.setBinaryExpr(
               pb.PhysicalBinaryExprNode
                 .newBuilder()
-                .setL(convertExprWithFallback(lhsCasted, isPruningExpr, fallback))
+                .setL(convertExprNodeInternal(lhsCasted, isPruningExpr, fallback))
                 .setR(buildExtScalarFunction("Spark_NullIfZero", rhsCasted :: Nil, rhs.dataType))
                 .setOp("Divide"))
           }
@@ -916,7 +920,7 @@ object NativeConverters extends Logging {
               _.setBinaryExpr(
                 pb.PhysicalBinaryExprNode
                   .newBuilder()
-                  .setL(convertExprWithFallback(lhsCasted, isPruningExpr, fallback))
+                  .setL(convertExprNodeInternal(lhsCasted, isPruningExpr, fallback))
                   .setR(
                     buildExtScalarFunction("Spark_NullIfZero", rhsCasted :: Nil, rhs.dataType))
                   .setOp("Modulo"))
@@ -930,8 +934,8 @@ object NativeConverters extends Logging {
               .newBuilder()
               .setNegated(false)
               .setCaseInsensitive(false)
-              .setExpr(convertExprWithFallback(e.left, isPruningExpr, fallback))
-              .setPattern(convertExprWithFallback(e.right, isPruningExpr, fallback)))
+              .setExpr(convertExprNodeInternal(e.left, isPruningExpr, fallback))
+              .setPattern(convertExprNodeInternal(e.right, isPruningExpr, fallback)))
         }
 
       // if rhs is complex in and/or operators, use short-circuiting implementation
@@ -943,8 +947,8 @@ object NativeConverters extends Logging {
           _.setScAndExpr(
             pb.PhysicalSCAndExprNode
               .newBuilder()
-              .setLeft(convertExprWithFallback(lhs, isPruningExpr, fallback))
-              .setRight(convertExprWithFallback(rhs, isPruningExpr, fallback)))
+              .setLeft(convertExprNodeInternal(lhs, isPruningExpr, fallback))
+              .setRight(convertExprNodeInternal(rhs, isPruningExpr, fallback)))
         }
       case Or(lhs, rhs)
           if SparkAuronConfiguration.FORCE_SHORT_CIRCUIT_AND_OR.get()
@@ -953,8 +957,8 @@ object NativeConverters extends Logging {
           _.setScOrExpr(
             pb.PhysicalSCOrExprNode
               .newBuilder()
-              .setLeft(convertExprWithFallback(lhs, isPruningExpr, fallback))
-              .setRight(convertExprWithFallback(rhs, isPruningExpr, fallback)))
+              .setLeft(convertExprNodeInternal(lhs, isPruningExpr, fallback))
+              .setRight(convertExprNodeInternal(rhs, isPruningExpr, fallback)))
         }
       case And(lhs, rhs) => buildBinaryExprNode(lhs, rhs, "And")
       case Or(lhs, rhs) => buildBinaryExprNode(lhs, rhs, "Or")
@@ -994,7 +998,7 @@ object NativeConverters extends Logging {
         buildScalarFunction(pb.ScalarFunction.Nvl2, e.children, e.dataType)
       case e: Floor if !e.dataType.isInstanceOf[DecimalType] =>
         if (e.child.dataType.isInstanceOf[LongType]) {
-          convertExprWithFallback(e.child, isPruningExpr, fallback)
+          convertExprNodeInternal(e.child, isPruningExpr, fallback)
         } else {
           buildExprNode {
             _.setTryCast(
@@ -1007,7 +1011,7 @@ object NativeConverters extends Logging {
         }
       case e: Ceil if !e.dataType.isInstanceOf[DecimalType] =>
         if (e.child.dataType.isInstanceOf[LongType]) {
-          convertExprWithFallback(e.child, isPruningExpr, fallback)
+          convertExprNodeInternal(e.child, isPruningExpr, fallback)
         } else {
           buildExprNode {
             _.setTryCast(
@@ -1043,7 +1047,7 @@ object NativeConverters extends Logging {
       case e @ (_: Round | _: BRound) =>
         val scale = e.children(1).eval()
         if (scale == null) {
-          convertExprWithFallback(Literal.create(null, e.dataType), isPruningExpr, fallback)
+          convertExprNodeInternal(Literal.create(null, e.dataType), isPruningExpr, fallback)
         } else {
           buildExtScalarFunction(
             if (e.isInstanceOf[BRound]) "Spark_BRound" else "Spark_Round",
@@ -1185,7 +1189,7 @@ object NativeConverters extends Logging {
               .newBuilder()
               .setName("starts_with")
               .setFun(pb.ScalarFunction.StartsWith)
-              .addArgs(convertExprWithFallback(expr, isPruningExpr, fallback))
+              .addArgs(convertExprNodeInternal(expr, isPruningExpr, fallback))
               .addArgs(convertExpr(Literal(prefix, StringType)))
               .setReturnType(convertDataType(BooleanType))))
       case StartsWith(expr, Literal(prefix, StringType)) =>
@@ -1193,7 +1197,7 @@ object NativeConverters extends Logging {
           _.setStringStartsWithExpr(
             pb.StringStartsWithExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(expr, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(expr, isPruningExpr, fallback))
               .setPrefix(prefix.toString)))
 
       case EndsWith(expr, Literal(suffix, StringType)) =>
@@ -1201,7 +1205,7 @@ object NativeConverters extends Logging {
           _.setStringEndsWithExpr(
             pb.StringEndsWithExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(expr, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(expr, isPruningExpr, fallback))
               .setSuffix(suffix.toString)))
 
       case Contains(expr, Literal(infix, StringType)) =>
@@ -1209,7 +1213,7 @@ object NativeConverters extends Logging {
           _.setStringContainsExpr(
             pb.StringContainsExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(expr, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(expr, isPruningExpr, fallback))
               .setInfix(infix.toString)))
 
       case Substring(str, Literal(pos, IntegerType), Literal(len, IntegerType)) =>
@@ -1261,7 +1265,7 @@ object NativeConverters extends Logging {
           case f => f
         }
         val caseWhen = CaseWhen(Seq((predicate, castedTrueValue)), castedFalseValue)
-        convertExprWithFallback(caseWhen, isPruningExpr, fallback)
+        convertExprNodeInternal(caseWhen, isPruningExpr, fallback)
 
       case e @ CaseWhen(branches, elseValue) =>
         val caseExpr = pb.PhysicalCaseNode.newBuilder()
@@ -1272,8 +1276,8 @@ object NativeConverters extends Logging {
           }
           pb.PhysicalWhenThen
             .newBuilder()
-            .setWhenExpr(convertExprWithFallback(w, isPruningExpr, fallback))
-            .setThenExpr(convertExprWithFallback(casted, isPruningExpr, fallback))
+            .setWhenExpr(convertExprNodeInternal(w, isPruningExpr, fallback))
+            .setThenExpr(convertExprNodeInternal(casted, isPruningExpr, fallback))
             .build()
         }
         caseExpr.addAllWhenThenExpr(whenThens.asJava)
@@ -1282,7 +1286,7 @@ object NativeConverters extends Logging {
             case el if el.dataType != e.dataType => Cast(el, e.dataType)
             case el => el
           }
-          caseExpr.setElseExpr(convertExprWithFallback(casted, isPruningExpr, fallback))
+          caseExpr.setElseExpr(convertExprNodeInternal(casted, isPruningExpr, fallback))
         }
         pb.PhysicalExprNode.newBuilder().setCase(caseExpr).build()
 
@@ -1361,7 +1365,7 @@ object NativeConverters extends Logging {
             pb.PhysicalNamedStructExprNode
               .newBuilder()
               .addAllValues(e.valExprs
-                .map(value => convertExprWithFallback(value, isPruningExpr, fallback))
+                .map(value => convertExprNodeInternal(value, isPruningExpr, fallback))
                 .asJava)
               .setReturnType(convertDataType(e.dataType)))
         }
@@ -1377,7 +1381,7 @@ object NativeConverters extends Logging {
           _.setGetIndexedFieldExpr(
             pb.PhysicalGetIndexedFieldExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(e.child, isPruningExpr, fallback))
               .setKey(convertExpr(Literal(ordinalValue.longValue() + 1, LongType)).getLiteral))
         }
 
@@ -1388,7 +1392,7 @@ object NativeConverters extends Logging {
           _.setGetMapValueExpr(
             pb.PhysicalGetMapValueExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(e.child, isPruningExpr, fallback))
               .setKey(convertExpr(Literal(value, dataType)).getLiteral))
         }
 
@@ -1397,7 +1401,7 @@ object NativeConverters extends Logging {
           _.setGetIndexedFieldExpr(
             pb.PhysicalGetIndexedFieldExprNode
               .newBuilder()
-              .setExpr(convertExprWithFallback(e.child, isPruningExpr, fallback))
+              .setExpr(convertExprNodeInternal(e.child, isPruningExpr, fallback))
               .setKey(convertExpr(Literal(e.ordinal, IntegerType)).getLiteral))
         }
 
@@ -1608,8 +1612,8 @@ object NativeConverters extends Logging {
       _.setBinaryExpr(
         pb.PhysicalBinaryExprNode
           .newBuilder()
-          .setL(convertExprWithFallback(lhs, isPruningExpr, fallback))
-          .setR(convertExprWithFallback(rhs, isPruningExpr, fallback))
+          .setL(convertExprNodeInternal(lhs, isPruningExpr, fallback))
+          .setR(convertExprNodeInternal(rhs, isPruningExpr, fallback))
           .setOp(op))
     }
   }
@@ -1627,7 +1631,7 @@ object NativeConverters extends Logging {
           .setName(fn.name())
           .setFun(fn)
           .addAllArgs(
-            args.map(expr => convertExprWithFallback(expr, isPruningExpr, fallback)).asJava)
+            args.map(expr => convertExprNodeInternal(expr, isPruningExpr, fallback)).asJava)
           .setReturnType(convertDataType(dataType)))
     }
 
@@ -1644,7 +1648,7 @@ object NativeConverters extends Logging {
           .setName(name)
           .setFun(pb.ScalarFunction.AuronExtFunctions)
           .addAllArgs(
-            args.map(expr => convertExprWithFallback(expr, isPruningExpr, fallback)).asJava)
+            args.map(expr => convertExprNodeInternal(expr, isPruningExpr, fallback)).asJava)
           .setReturnType(convertDataType(dataType)))
     }
 
@@ -1706,7 +1710,7 @@ object NativeConverters extends Logging {
     if (expr.sec.foldable) {
       expr.sec.eval(null) match {
         case null =>
-          return convertExprWithFallback(
+          return convertExprNodeInternal(
             Literal.create(null, expr.dataType),
             isPruningExpr,
             fallback)
@@ -1731,7 +1735,7 @@ object NativeConverters extends Logging {
           buildSparkUdfWrapperExpr(expr, fallback),
           expr.dataType,
           nullable = true)))
-    convertExprWithFallback(guarded, isPruningExpr, fallback)
+    convertExprNodeInternal(guarded, isPruningExpr, fallback)
   }
 
   private def buildMonthsBetweenExt(

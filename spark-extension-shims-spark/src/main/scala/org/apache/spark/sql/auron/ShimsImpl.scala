@@ -661,35 +661,38 @@ class ShimsImpl extends Shims with Logging {
       .build()
   }
 
-  override def isTimestampDayTimeInterval(expr: Expression): Boolean = {
-    expr match {
-      case TimestampDayTimeInterval() => true
-      case _ => false
-    }
+  // Day-time intervals appeared in Spark 3.2. Spark 4.1 renamed the addition expression.
+  @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0")
+  override def requiresFullFallback: Expression => Boolean = {
+    case add: org.apache.spark.sql.catalyst.expressions.TimeAdd =>
+      add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
+    case _ => false
   }
 
-  override def isTimestampIntervalFallbackNode(expr: Expression): Boolean =
-    timestampIntervalFallbackNode(expr)
+  @sparkver("4.1 / 4.2")
+  override def requiresFullFallback: Expression => Boolean = {
+    case add: org.apache.spark.sql.catalyst.expressions.TimestampAddInterval =>
+      add.right.dataType.isInstanceOf[org.apache.spark.sql.types.DayTimeIntervalType]
+    case _ => false
+  }
 
-  // Enable complete-expression fallback only for Spark 3.5.
-  @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 4.0 / 4.1 / 4.2")
-  private val timestampIntervalFallbackNode: Expression => Boolean = _ => false
-
+  // Only Spark 3.5 can keep these expressions in a native operator.
   @sparkver("3.5")
-  private def timestampIntervalFallbackNode(expr: Expression): Boolean = {
+  override val supportsFullFallback: Expression => Boolean = {
     import org.apache.spark.sql.catalyst.expressions._
 
-    expr match {
-      case _: Literal | _: AttributeReference | _: BoundReference | _: Cast | _: TryEval | _: If |
-          _: CaseWhen | _: Coalesce | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull |
-          _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
-          _: LessThanOrEqual | _: Add | _: Subtract | _: Multiply | _: Divide |
-          _: IntegralDivide | _: Remainder | _: UnaryMinus | _: Abs | _: FromUTCTimestamp |
-          _: ToUTCTimestamp | _: MicrosToTimestamp =>
-        true
-      case TimestampDayTimeInterval() => expr.children.last.isInstanceOf[Literal]
-      case _ => false
-    }
+    expr =>
+      expr match {
+        case _: Literal | _: AttributeReference | _: BoundReference | _: Cast | _: TryEval |
+            _: If | _: CaseWhen | _: Coalesce | _: And | _: Or | _: Not | _: IsNull |
+            _: IsNotNull | _: EqualTo | _: EqualNullSafe | _: GreaterThan |
+            _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual | _: Add | _: Subtract |
+            _: Multiply | _: Divide | _: IntegralDivide | _: Remainder | _: UnaryMinus | _: Abs |
+            _: FromUTCTimestamp | _: ToUTCTimestamp | _: MicrosToTimestamp =>
+          true
+        case add: TimeAdd => requiresFullFallback(add) && add.right.isInstanceOf[Literal]
+        case _ => false
+      }
   }
 
   override def convertMoreExprWithFallback(
@@ -760,27 +763,6 @@ class ShimsImpl extends Shims with Logging {
           case None =>
         }
         None
-    }
-  }
-
-  private object TimestampDayTimeInterval {
-    import org.apache.spark.sql.catalyst.expressions._
-
-    // Spark 4.1 and 4.2 use TimestampAddInterval instead of TimeAdd.
-    @sparkver("3.0 / 3.1 / 3.2 / 3.3 / 3.4 / 3.5 / 4.0")
-    def unapply(add: TimeAdd): Boolean = isDayTime(add)
-
-    @sparkver("4.1 / 4.2")
-    def unapply(add: TimestampAddInterval): Boolean = isDayTime(add)
-
-    // DayTimeIntervalType is only available in Spark 3.2 and later.
-    @sparkver("3.0 / 3.1")
-    private val isDayTime: TimeAdd => Boolean = _ => false
-
-    @sparkver("3.2 / 3.3 / 3.4 / 3.5 / 4.0 / 4.1 / 4.2")
-    private def isDayTime(add: BinaryExpression): Boolean = {
-      import org.apache.spark.sql.types.DayTimeIntervalType
-      add.right.dataType.isInstanceOf[DayTimeIntervalType]
     }
   }
 

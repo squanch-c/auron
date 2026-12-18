@@ -941,15 +941,6 @@ object AuronConverters extends Logging {
     }
   }
 
-  private def rejectTimestampDayTimeInterval(
-      expressions: Seq[Expression],
-      context: String): Unit = {
-    if (expressions.exists(NativeConverters.hasTimestampDayTimeInterval)) {
-      throw new UnsupportedOperationException(
-        s"timestamp day-time interval requires Spark execution in $context")
-    }
-  }
-
   private def validateNativeJoinCondition(
       condition: Option[Expression],
       joinType: JoinType): Unit = {
@@ -957,15 +948,14 @@ object AuronConverters extends Logging {
       assert(
         SparkAuronConfiguration.ENABLE_NATIVE_JOIN_CONDITION.get(),
         "native join condition is disabled")
-      if (NativeConverters.hasTimestampDayTimeInterval(expr)) {
-        // Semi, anti and existence joins may stop at the first matching candidate in Spark.
-        // Native joins evaluate candidate batches, including rows Spark would not evaluate.
+      if (NativeConverters.requiresFullFallback(expr)) {
+        // Spark can stop at the first match. A batch can also contain later, failing candidates.
         joinType match {
           case Inner | LeftOuter | RightOuter | FullOuter =>
             NativeConverters.convertExprWithFullFallback(expr)
           case _ =>
             throw new UnsupportedOperationException(
-              s"timestamp day-time interval requires Spark execution in $joinType join")
+              s"full expression fallback is unsafe for $joinType")
         }
       } else {
         validateNativeJoinConditionExpr(expr)
@@ -1057,7 +1047,10 @@ object AuronConverters extends Logging {
       require(
         JoinBuildSides.supportsBroadcastJoin(joinType, buildSide),
         s"native broadcast join does not support $joinType with $buildSide")
-      rejectTimestampDayTimeInterval(condition.toSeq, "broadcast nested loop join condition")
+      if (condition.exists(NativeConverters.requiresFullFallback)) {
+        throw new UnsupportedOperationException(
+          "broadcast nested loop join requires a native condition")
+      }
       validateNativeJoinCondition(condition, joinType)
 
       // verify build side is native
@@ -1093,8 +1086,10 @@ object AuronConverters extends Logging {
 
   def convertBroadcastExchangeExec(exec: BroadcastExchangeExec): SparkPlan = {
     exec.mode match {
-      case mode: HashedRelationBroadcastMode =>
-        rejectTimestampDayTimeInterval(mode.key, "broadcast join keys")
+      case mode: HashedRelationBroadcastMode
+          if mode.key.exists(NativeConverters.requiresFullFallback) =>
+        throw new UnsupportedOperationException(
+          "broadcast keys cannot use full expression fallback")
       case _ =>
     }
     logDebugPlanConversion(exec, Seq("mode" -> exec.mode))
@@ -1603,9 +1598,8 @@ object AuronConverters extends Logging {
     if (!aggregateExprs.forall(_.mode == Partial)) {
       return None
     }
-    // Keep interval inputs with their aggregate so FILTER still controls their evaluation.
-    // The aggregate's expression conversion will decide whether native execution is supported.
-    if ((aggregateExprs ++ groupingExprs).exists(NativeConverters.hasTimestampDayTimeInterval)) {
+    // Projecting arguments below the aggregate would evaluate them before FILTER.
+    if ((aggregateExprs ++ groupingExprs).exists(NativeConverters.requiresFullFallback)) {
       return None
     }
     val aggExprChildren = aggregateExprs.flatMap(_.aggregateFunction.children)
